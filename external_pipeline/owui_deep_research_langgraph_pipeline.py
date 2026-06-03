@@ -1,11 +1,11 @@
 """
 title: OWUI Deep Research LangGraph Pipeline
 author: ChatGPT
-version: 0.1.7-auto-event-defaults
+version: 0.1.9-backend-progress
 license: MIT
 requirements: httpx>=0.27.0, pydantic>=2.0.0, langgraph>=0.2.0
 
-MVP multi-agent research Pipeline for Open WebUI with UI status events, including external Event API fallback:
+MVP multi-agent research Pipeline for Open WebUI with backend progress logs:
 OWUI -> Pipeline -> LangGraph supervisor -> KB / Web / GIS nodes -> synthesis.
 
 Important compatibility note:
@@ -13,12 +13,11 @@ Some Open WebUI Pipelines runners call `pipe()` synchronously. Therefore the
 public `pipe()` method in this file is intentionally `def pipe(...)`, not
 `async def pipe(...)`. It runs the async graph internally.
 
-v0.1.8 changes:
+v0.1.9 changes:
 - Defaults OWUI_BASE_URL to http://87.228.65.110:8503.
 - Defaults DEFAULT_KNOWLEDGE_IDS to 2a0b4bcd-aa58-452e-a01d-e90cd16a3229.
-- Hides manual External Event token/chat_id/message_id Valves so Open WebUI no longer marks them required.
-- External Event API token is automatically resolved from OWUI_SERVICE_TOKEN/current user token/env.
-- chat_id/message_id are auto-detected from request body/metadata/headers when OWUI forwards them.
+- Removes External Event API / chat_id / message_id logic.
+- Prints readable backend progress logs for Supervisor, KB, Web, GIS, and Synthesis steps.
 """
 
 import asyncio
@@ -114,35 +113,17 @@ class Pipeline:
             default=True,
             description="Bypass research graph for Open WebUI automatic chat-title generation prompts.",
         )
-        ENABLE_UI_STATUS_EVENTS: bool = Field(
+        PRINT_BACKEND_PROGRESS: bool = Field(
             default=True,
-            description="Emit Open WebUI status events via __event_emitter__ when the runner provides it.",
+            description="Print concise agent/tool progress logs to the Pipelines backend stdout.",
         )
-        VERBOSE_UI_TOOL_EVENTS: bool = Field(
+        VERBOSE_BACKEND_TOOL_EVENTS: bool = Field(
             default=True,
-            description="Show detailed agent/tool/endpoint status events in the chat UI.",
+            description="Print detailed agent/tool/endpoint progress logs to backend stdout.",
         )
-        WARN_WHEN_EVENT_EMITTER_MISSING: bool = Field(
-            default=True,
-            description="Print a warning when the current Pipelines runner does not provide __event_emitter__.",
-        )
-        ENABLE_EXTERNAL_EVENT_API: bool = Field(
-            default=True,
-            description="When __event_emitter__ is unavailable, try to POST status events back to Open WebUI via /api/v1/chats/{chat_id}/messages/{message_id}/event.",
-        )
-        # Manual External Event fields are intentionally NOT exposed as Valves.
-        # Open WebUI sometimes renders string Valves as required inputs, which is
-        # confusing because these values are normally auto-detected. Advanced
-        # overrides can still be supplied through environment variables:
-        #   OWUI_EVENT_API_TOKEN, OWUI_EVENT_CHAT_ID, OWUI_EVENT_MESSAGE_ID,
-        #   OWUI_EVENT_PATH_TEMPLATE.
-        DEBUG_EVENT_CONTEXT: bool = Field(
-            default=True,
-            description="Print detected chat_id/message_id candidates for external event API debugging.",
-        )
-        PREFER_NATIVE_EVENT_EMITTER: bool = Field(
-            default=True,
-            description="If __event_emitter__ is provided, use it. External event API can still be used as fallback when missing.",
+        ENABLE_NATIVE_UI_STATUS_EVENTS: bool = Field(
+            default=False,
+            description="Optional: also emit native __event_emitter__ status events if the runner provides it. External Pipelines usually does not.",
         )
         USE_QUERY_DOC_FALLBACK: bool = Field(
             default=False,
@@ -154,7 +135,7 @@ class Pipeline:
         )
 
     def __init__(self):
-        self.name = "OWUI Deep Research LangGraph"
+        self.name = "OWUI Deep Research LangGraph Backend Progress"
         self.valves = self.Valves()
         self._graph = None
         self._debug("initialized", {
@@ -254,17 +235,12 @@ class Pipeline:
             "has_user": bool(__user__),
             "has_event_emitter": bool(__event_emitter__),
         })
-        # Build a UI event emitter. In native OWUI Functions/Pipes this will be the injected
-        # __event_emitter__. In external Pipelines it is usually missing, so v0.1.6 can
-        # optionally POST events back to OWUI's chat-message event API if chat_id/message_id
-        # are available in body/kwargs/metadata/headers.
-        ui_event_emitter = self._make_ui_event_emitter(body, __user__, __event_emitter__, kwargs)
-
-        if not __event_emitter__ and not ui_event_emitter and self.valves.WARN_WHEN_EVENT_EMITTER_MISSING:
-            self._debug(
-                "event_emitter_missing",
-                "No native __event_emitter__ and no external event API context. UI status pills will not be visible; stdout debug logs are still active.",
-            )
+        # External Pipelines usually does not receive __event_emitter__.
+        # v0.1.9 intentionally avoids External Event API / chat_id / message_id logic and
+        # prints human-readable progress to backend stdout instead.
+        ui_event_emitter = __event_emitter__ if self.valves.ENABLE_NATIVE_UI_STATUS_EVENTS else None
+        if not ui_event_emitter:
+            self._progress("ℹ️ External Pipelines mode: UI event emitter unavailable; progress is printed to backend logs.", done=False)
 
         messages = body.get("messages", []) if isinstance(body, dict) else []
         query = self._latest_user_message(messages)
@@ -284,7 +260,7 @@ class Pipeline:
             "resolved_token": self._mask_token(token),
             "token_source": "OWUI_SERVICE_TOKEN" if self.valves.OWUI_SERVICE_TOKEN else "__user__ token/api_key/access_token or empty",
         })
-        await self._emit(ui_event_emitter, "🧭 Routing request across research agents...", done=False)
+        await self._emit(ui_event_emitter, "🧭 Supervisor routing request across KB/Web/GIS agents...", done=False)
 
         state: ResearchState = {
             "query": query,
@@ -332,12 +308,11 @@ class Pipeline:
             __user__ = kwargs.get("__user__") or (body.get("user") if isinstance(body, dict) else None) or {}
         if isinstance(body, dict):
             # External Pipelines runners often pass useful values as top-level kwargs
-            # rather than inside body. Merge them in so message parsing and external
-            # event-context discovery can see them. Existing body values win.
+            # rather than inside body. Merge them in so message parsing can see them.
+            # Existing body values win.
             for key in (
                 "user_message", "model_id", "messages", "metadata", "__metadata__",
                 "meta", "params", "request", "headers", "request_headers",
-                "chat_id", "chatId", "message_id", "messageId",
             ):
                 if key in kwargs and key not in body:
                     body[key] = kwargs[key]
@@ -385,7 +360,7 @@ class Pipeline:
 
         async def kb_node(state: ResearchState) -> dict[str, Any]:
             self._debug("node:kb:start", {"token": self._mask_token(state.get("user_token", ""))})
-            await self._emit(state.get("_event_emitter"), "📚 Searching Open WebUI knowledge bases...", done=False)
+            await self._emit(state.get("_event_emitter"), "📚 KB Agent searching Open WebUI knowledge base...", done=False)
             try:
                 results = await self._kb_research(state["query"], state.get("user_token", ""), state.get("_event_emitter"))
                 self._debug("node:kb:done", {"results_count": len(results), "results_preview": self._short_json(results, 1200)})
@@ -398,7 +373,7 @@ class Pipeline:
 
         async def web_node(state: ResearchState) -> dict[str, Any]:
             self._debug("node:web:start", {"token": self._mask_token(state.get("user_token", ""))})
-            await self._emit(state.get("_event_emitter"), "🌐 Running OWUI web search...", done=False)
+            await self._emit(state.get("_event_emitter"), "🌐 Web Agent searching external sources through OWUI Web Search...", done=False)
             try:
                 results = await self._web_research(state["query"], state.get("user_token", ""), state.get("_event_emitter"))
                 self._debug("node:web:done", {"results_count": len(results), "results_preview": self._short_json(results, 1200)})
@@ -411,7 +386,7 @@ class Pipeline:
 
         async def gis_node(state: ResearchState) -> dict[str, Any]:
             self._debug("node:gis:start", {"GIS_BASE_URL": self.valves.GIS_BASE_URL, "endpoint": self.valves.GIS_HEALTH_ENDPOINT})
-            await self._emit(state.get("_event_emitter"), "🗺️ Querying GIS REST API...", done=False)
+            await self._emit(state.get("_event_emitter"), "🗺️ GIS Agent querying GIS REST API...", done=False)
             try:
                 results = await self._gis_research(state["query"], state.get("_event_emitter"))
                 self._debug("node:gis:done", {"results_count": len(results), "results_preview": self._short_json(results, 1200)})
@@ -429,7 +404,7 @@ class Pipeline:
                 "gis_results": len(state.get("gis_results", [])),
                 "errors": state.get("errors", []),
             })
-            await self._emit(state.get("_event_emitter"), "🧩 Synthesizing final answer...", done=False)
+            await self._emit(state.get("_event_emitter"), "🧩 Synthesis Agent combining KB/Web/GIS results...", done=False)
             answer = await self._synthesize(state)
             self._debug("node:synthesis:done", {"answer_preview": answer[:1200]})
             await self._emit(state.get("_event_emitter"), "✅ Synthesis Agent finished", done=False)
@@ -581,13 +556,13 @@ class Pipeline:
         for path, payload in payloads:
             try:
                 self._debug("search_knowledge_base:request", {"path": path, "payload": payload})
-                if self.valves.VERBOSE_UI_TOOL_EVENTS:
+                if self.valves.VERBOSE_BACKEND_TOOL_EVENTS:
                     await self._emit(event_emitter, f"📚 KB Agent → POST {path} (kb={self._short_id(kb_id)})", done=False)
                 data = await self._owui_request("POST", path, token=token, json_body=payload)
                 self._debug("search_knowledge_base:raw_response", self._short_json(data, 3000))
                 chunks = self._normalize_retrieval_results(data)
                 self._debug("search_knowledge_base:chunks", {"path": path, "chunks_count": len(chunks)})
-                if self.valves.VERBOSE_UI_TOOL_EVENTS:
+                if self.valves.VERBOSE_BACKEND_TOOL_EVENTS:
                     await self._emit(event_emitter, f"📚 KB Agent ← {len(chunks)} chunk(s) from {path}", done=False)
                 if chunks:
                     return [
@@ -649,7 +624,7 @@ class Pipeline:
             self._debug("web_research:no_token", "No OWUI token available")
             return [{"source": "OWUI Web Search", "content": "No OWUI token available; cannot call OWUI web search."}]
 
-        if self.valves.VERBOSE_UI_TOOL_EVENTS:
+        if self.valves.VERBOSE_BACKEND_TOOL_EVENTS:
             await self._emit(event_emitter, f"🌐 Web Agent → POST {self.valves.WEB_SEARCH_ENDPOINT}", done=False)
         data = await self._owui_request(
             "POST",
@@ -660,7 +635,7 @@ class Pipeline:
         self._debug("web_research:raw_response", self._short_json(data, 3000))
         results = self._normalize_web_results(data)
         self._debug("web_research:normalized", {"results_count": len(results), "preview": self._short_json(results, 1200)})
-        if self.valves.VERBOSE_UI_TOOL_EVENTS:
+        if self.valves.VERBOSE_BACKEND_TOOL_EVENTS:
             await self._emit(event_emitter, f"🌐 Web Agent ← {len(results)} source(s)", done=False)
 
         if self.valves.INDEX_WEB_RESULTS:
@@ -719,12 +694,12 @@ class Pipeline:
 
     async def _gis_research(self, query: str, event_emitter=None) -> list[dict[str, Any]]:
         self._debug("gis_research:start", {"query": query[:300], "base_url": self.valves.GIS_BASE_URL, "endpoint": self.valves.GIS_HEALTH_ENDPOINT})
-        if self.valves.VERBOSE_UI_TOOL_EVENTS:
+        if self.valves.VERBOSE_BACKEND_TOOL_EVENTS:
             await self._emit(event_emitter, f"🗺️ GIS Agent → POST {self.valves.GIS_HEALTH_ENDPOINT}", done=False)
         data = await self._gis_request("POST", self.valves.GIS_HEALTH_ENDPOINT, json_body={})
         self._debug("gis_research:raw_response", self._short_json(data, 3000))
         projects = data.get("projects", []) if isinstance(data, dict) else []
-        if self.valves.VERBOSE_UI_TOOL_EVENTS:
+        if self.valves.VERBOSE_BACKEND_TOOL_EVENTS:
             await self._emit(event_emitter, f"🗺️ GIS Agent ← {len(projects) if isinstance(projects, list) else 0} project(s)", done=False)
         if isinstance(projects, list) and projects:
             lines = []
@@ -918,226 +893,12 @@ class Pipeline:
             traceback.print_exc()
             raise
 
-    def _make_ui_event_emitter(self, body: Any, user: Optional[dict[str, Any]], native_event_emitter: Any, kwargs: dict[str, Any]):
-        """Return a callable emitter for UI status events.
-
-        Priority:
-        1) Native __event_emitter__ when provided by OWUI Function/Pipe runtime.
-        2) External Open WebUI event API fallback when the external Pipelines runner
-           exposes chat_id and message_id via body/metadata/headers, or when manual
-           debug overrides are configured in Valves.
-        """
-        emitters = []
-        if native_event_emitter and self.valves.PREFER_NATIVE_EVENT_EMITTER:
-            emitters.append(native_event_emitter)
-
-        external = self._build_external_event_api_emitter(body, user, kwargs)
-        if external:
-            emitters.append(external)
-
-        if not emitters:
-            return None
-        if len(emitters) == 1:
-            return emitters[0]
-
-        async def combined(payload: dict[str, Any]):
-            for emitter in emitters:
-                try:
-                    result = emitter(payload)
-                    if hasattr(result, "__await__"):
-                        await result
-                except Exception as exc:
-                    self._debug("combined_event_emitter_failed", f"{type(exc).__name__}: {exc}")
-        return combined
-
-    def _build_external_event_api_emitter(self, body: Any, user: Optional[dict[str, Any]], kwargs: dict[str, Any]):
-        if not self.valves.ENABLE_EXTERNAL_EVENT_API:
-            return None
-
-        ctx = self._extract_external_event_context(body, user, kwargs)
-        chat_id = ctx.get("chat_id")
-        message_id = ctx.get("message_id")
-        token = (
-            os.getenv("OWUI_EVENT_API_TOKEN", "")
-            or self.valves.OWUI_SERVICE_TOKEN
-            or self._resolve_token(user)
-        )
-
-        if self.valves.DEBUG_EVENT_CONTEXT:
-            self._debug("external_event_context", {
-                "chat_id": self._short_id(chat_id or ""),
-                "message_id": self._short_id(message_id or ""),
-                "chat_id_source": ctx.get("chat_id_source", "<missing>"),
-                "message_id_source": ctx.get("message_id_source", "<missing>"),
-                "token": self._mask_token(token),
-                "manual_chat_id_set": bool(os.getenv("OWUI_EVENT_CHAT_ID", "")),
-                "manual_message_id_set": bool(os.getenv("OWUI_EVENT_MESSAGE_ID", "")),
-                "body_keys": list(body.keys()) if isinstance(body, dict) else type(body).__name__,
-                "kwargs_keys": list(kwargs.keys()),
-            })
-
-        if not chat_id or not message_id or not token:
-            self._debug("external_event_api_unavailable", {
-                "reason": "missing chat_id/message_id/token",
-                "has_chat_id": bool(chat_id),
-                "has_message_id": bool(message_id),
-                "has_token": bool(token),
-                "hint": "External Pipelines only gets user_message/model_id/messages in many OWUI versions. Enable forwarded metadata/headers or use native Function/Pipe for guaranteed __event_emitter__.",
-            })
-            return None
-
-        base = self.valves.OWUI_BASE_URL.rstrip("/")
-        path_template = os.getenv("OWUI_EVENT_PATH_TEMPLATE", "/api/v1/chats/{chat_id}/messages/{message_id}/event")
-        path = path_template.format(chat_id=chat_id, message_id=message_id)
-        url = f"{base}{path if path.startswith('/') else '/' + path}"
-        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
-
-        async def external_emit(payload: dict[str, Any]):
-            # The external endpoint expects the same event payload shape used by
-            # __event_emitter__, e.g. {"type":"status","data":{...}}.
-            try:
-                async with httpx.AsyncClient(timeout=min(30.0, float(self.valves.REQUEST_TIMEOUT_SECONDS))) as client:
-                    resp = await client.post(url, headers=headers, json=payload)
-                    self._debug("external_event_api_response", {
-                        "status_code": resp.status_code,
-                        "url": url,
-                        "payload_type": payload.get("type"),
-                        "description": (payload.get("data") or {}).get("description", "")[:160],
-                        "response_preview": resp.text[:500],
-                    })
-                    resp.raise_for_status()
-            except Exception as exc:
-                self._debug("external_event_api_error", {
-                    "url": url,
-                    "error": f"{type(exc).__name__}: {exc}",
-                    "payload_preview": self._short_json(payload, 1000),
-                })
-        return external_emit
-
-    def _extract_external_event_context(self, body: Any, user: Optional[dict[str, Any]], kwargs: dict[str, Any]) -> dict[str, str]:
-        ctx: dict[str, str] = {}
-
-        # Manual overrides are hidden from Valves and only available via env vars.
-        # message_id is turn-specific, so these are for debugging only.
-        env_chat_id = os.getenv("OWUI_EVENT_CHAT_ID", "")
-        env_message_id = os.getenv("OWUI_EVENT_MESSAGE_ID", "")
-        if env_chat_id:
-            ctx["chat_id"] = env_chat_id
-            ctx["chat_id_source"] = "env.OWUI_EVENT_CHAT_ID"
-        if env_message_id:
-            ctx["message_id"] = env_message_id
-            ctx["message_id_source"] = "env.OWUI_EVENT_MESSAGE_ID"
-
-        if ctx.get("chat_id") and ctx.get("message_id"):
-            return ctx
-
-        dict_sources: list[tuple[str, Any]] = []
-        dict_sources.append(("kwargs", kwargs))
-        if isinstance(body, dict):
-            dict_sources.append(("body", body))
-            for k in ("metadata", "__metadata__", "meta", "params", "request", "event", "chat", "message"):
-                if isinstance(body.get(k), dict):
-                    dict_sources.append((f"body.{k}", body.get(k)))
-        if isinstance(user, dict):
-            dict_sources.append(("user", user))
-        for k in ("metadata", "__metadata__", "meta", "params", "request", "event", "chat", "message"):
-            if isinstance(kwargs.get(k), dict):
-                dict_sources.append((f"kwargs.{k}", kwargs.get(k)))
-
-        # Direct key search first.
-        chat_keys = ["chat_id", "chatId", "chat-id", "conversation_id", "conversationId", "conversation-id"]
-        message_keys = [
-            "message_id", "messageId", "message-id", "response_message_id", "responseMessageId",
-            "assistant_message_id", "assistantMessageId", "current_message_id", "currentMessageId",
-        ]
-        for source_name, obj in dict_sources:
-            if not isinstance(obj, dict):
-                continue
-            if not ctx.get("chat_id"):
-                val, key = self._first_key_recursive(obj, chat_keys)
-                if val:
-                    ctx["chat_id"] = str(val)
-                    ctx["chat_id_source"] = f"{source_name}.{key}"
-            if not ctx.get("message_id"):
-                val, key = self._first_key_recursive(obj, message_keys)
-                if val:
-                    ctx["message_id"] = str(val)
-                    ctx["message_id_source"] = f"{source_name}.{key}"
-            if ctx.get("chat_id") and ctx.get("message_id"):
-                return ctx
-
-        # Try request headers if the runner forwards a request object.
-        req = kwargs.get("__request__") or kwargs.get("request")
-        headers = self._extract_headers(req)
-        if isinstance(body, dict):
-            body_headers = body.get("headers") or body.get("request_headers")
-            if isinstance(body_headers, dict):
-                headers.update({str(k).lower(): str(v) for k, v in body_headers.items()})
-
-        if headers:
-            chat_header_keys = [
-                "x-openwebui-chat-id", "x-open-webui-chat-id", "x-owui-chat-id",
-                "x-chat-id", "chat-id", "chat_id",
-            ]
-            message_header_keys = [
-                "x-openwebui-message-id", "x-open-webui-message-id", "x-owui-message-id",
-                "x-message-id", "message-id", "message_id",
-            ]
-            if not ctx.get("chat_id"):
-                for k in chat_header_keys:
-                    if headers.get(k):
-                        ctx["chat_id"] = headers[k]
-                        ctx["chat_id_source"] = f"header.{k}"
-                        break
-            if not ctx.get("message_id"):
-                for k in message_header_keys:
-                    if headers.get(k):
-                        ctx["message_id"] = headers[k]
-                        ctx["message_id_source"] = f"header.{k}"
-                        break
-
-        return ctx
-
-    def _first_key_recursive(self, obj: Any, keys: list[str], max_depth: int = 4, _depth: int = 0):
-        if _depth > max_depth:
-            return None, ""
-        if isinstance(obj, dict):
-            for k in keys:
-                if k in obj and obj[k] not in (None, ""):
-                    return obj[k], k
-            for k, v in obj.items():
-                val, found_key = self._first_key_recursive(v, keys, max_depth, _depth + 1)
-                if val:
-                    return val, f"{k}.{found_key}"
-        elif isinstance(obj, list):
-            for i, item in enumerate(obj[:10]):
-                val, found_key = self._first_key_recursive(item, keys, max_depth, _depth + 1)
-                if val:
-                    return val, f"[{i}].{found_key}"
-        return None, ""
-
-    def _extract_headers(self, request_obj: Any) -> dict[str, str]:
-        headers: dict[str, str] = {}
-        if not request_obj:
-            return headers
-        raw = None
-        try:
-            raw = getattr(request_obj, "headers", None)
-        except Exception:
-            raw = None
-        if raw is None and isinstance(request_obj, dict):
-            raw = request_obj.get("headers")
-        try:
-            if raw:
-                headers = {str(k).lower(): str(v) for k, v in dict(raw).items()}
-        except Exception:
-            pass
-        return headers
-
     async def _emit(self, event_emitter, description: str, done: bool = False, hidden: bool = False, extra: Optional[dict[str, Any]] = None):
-        if not self.valves.ENABLE_UI_STATUS_EVENTS:
-            return
-        if not event_emitter:
+        # Always print readable progress in external Pipelines backend logs.
+        self._progress(description, done=done)
+
+        # Optional native UI event emitter support for cases where the runner provides it.
+        if not self.valves.ENABLE_NATIVE_UI_STATUS_EVENTS or not event_emitter:
             return
         payload = {"type": "status", "data": {"description": description, "done": done, "hidden": hidden}}
         if extra:
@@ -1147,7 +908,17 @@ class Pipeline:
             if hasattr(maybe, "__await__"):
                 await maybe
         except Exception as exc:
-            print(f"[pipeline] event emit failed: {exc}", flush=True)
+            print(f"[pipeline] native event emit failed: {exc}", flush=True)
+
+    def _progress(self, message: str, done: bool = False):
+        if not getattr(self.valves, "PRINT_BACKEND_PROGRESS", True):
+            return
+        try:
+            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+            marker = "done" if done else "run"
+            print(f"[pipeline-progress][{ts}][{marker}] {message}", flush=True)
+        except Exception as exc:
+            print(f"[pipeline-progress] failed to print progress: {exc}", flush=True)
 
     def _short_id(self, value: str, n: int = 8) -> str:
         value = str(value or "")
