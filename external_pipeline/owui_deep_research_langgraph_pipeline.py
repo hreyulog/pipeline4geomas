@@ -1,7 +1,7 @@
 """
 title: OWUI Deep Research LangGraph Pipeline
 author: ChatGPT
-version: 0.1.1
+version: 0.1.2
 license: MIT
 requirements: httpx>=0.27.0, pydantic>=2.0.0, langgraph>=0.2.0
 
@@ -14,15 +14,13 @@ public `pipe()` method in this file is intentionally `def pipe(...)`, not
 `async def pipe(...)`. It runs the async graph internally.
 """
 
-from __future__ import annotations
-
 import asyncio
 import json
 import operator
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional, TypedDict, Annotated
+from typing import Any, Optional, TypedDict, Annotated
 
 import httpx
 from pydantic import BaseModel, Field
@@ -30,14 +28,14 @@ from pydantic import BaseModel, Field
 
 class ResearchState(TypedDict, total=False):
     query: str
-    messages: List[Dict[str, Any]]
+    messages: list[dict[str, Any]]
     user_token: str
-    selected_agents: List[str]
-    kb_results: Annotated[List[Dict[str, Any]], operator.add]
-    web_results: Annotated[List[Dict[str, Any]], operator.add]
-    gis_results: Annotated[List[Dict[str, Any]], operator.add]
-    agent_notes: Annotated[List[str], operator.add]
-    errors: Annotated[List[str], operator.add]
+    selected_agents: list[str]
+    kb_results: Annotated[list[dict[str, Any]], operator.add]
+    web_results: Annotated[list[dict[str, Any]], operator.add]
+    gis_results: Annotated[list[dict[str, Any]], operator.add]
+    agent_notes: Annotated[list[str], operator.add]
+    errors: Annotated[list[str], operator.add]
     final_answer: str
     started_at: float
     _event_emitter: Any
@@ -108,7 +106,7 @@ class Pipeline:
     def pipe(
         self,
         body: Any = None,
-        __user__: Optional[Dict[str, Any]] = None,
+        __user__: Optional[dict[str, Any]] = None,
         __event_emitter__=None,
         *args,
         **kwargs,
@@ -149,7 +147,7 @@ class Pipeline:
     async def _pipe_async(
         self,
         body: Any = None,
-        __user__: Optional[Dict[str, Any]] = None,
+        __user__: Optional[dict[str, Any]] = None,
         __event_emitter__=None,
         *args,
         **kwargs,
@@ -227,7 +225,7 @@ class Pipeline:
                 "pip install 'langgraph>=0.2.0' 'httpx>=0.27.0' 'pydantic>=2.0.0'"
             ) from exc
 
-        async def supervisor_node(state: ResearchState) -> Dict[str, Any]:
+        async def supervisor_node(state: ResearchState) -> dict[str, Any]:
             selected = await self._select_agents(state)
             await self._emit(
                 state.get("_event_emitter"),
@@ -249,7 +247,7 @@ class Pipeline:
                 sends.append(Send("synthesis_node", state))
             return sends
 
-        async def kb_node(state: ResearchState) -> Dict[str, Any]:
+        async def kb_node(state: ResearchState) -> dict[str, Any]:
             await self._emit(state.get("_event_emitter"), "📚 Searching Open WebUI knowledge bases...", done=False)
             try:
                 results = await self._kb_research(state["query"], state.get("user_token", ""))
@@ -257,7 +255,7 @@ class Pipeline:
             except Exception as exc:
                 return {"errors": [f"KB agent error: {type(exc).__name__}: {exc}"]}
 
-        async def web_node(state: ResearchState) -> Dict[str, Any]:
+        async def web_node(state: ResearchState) -> dict[str, Any]:
             await self._emit(state.get("_event_emitter"), "🌐 Running OWUI web search...", done=False)
             try:
                 results = await self._web_research(state["query"], state.get("user_token", ""))
@@ -265,7 +263,7 @@ class Pipeline:
             except Exception as exc:
                 return {"errors": [f"Web agent error: {type(exc).__name__}: {exc}"]}
 
-        async def gis_node(state: ResearchState) -> Dict[str, Any]:
+        async def gis_node(state: ResearchState) -> dict[str, Any]:
             await self._emit(state.get("_event_emitter"), "🗺️ Querying GIS REST API...", done=False)
             try:
                 results = await self._gis_research(state["query"])
@@ -273,7 +271,7 @@ class Pipeline:
             except Exception as exc:
                 return {"errors": [f"GIS agent error: {type(exc).__name__}: {exc}"]}
 
-        async def synthesis_node(state: ResearchState) -> Dict[str, Any]:
+        async def synthesis_node(state: ResearchState) -> dict[str, Any]:
             await self._emit(state.get("_event_emitter"), "🧩 Synthesizing final answer...", done=False)
             answer = await self._synthesize(state)
             return {"final_answer": answer}
@@ -293,7 +291,7 @@ class Pipeline:
         self._graph = graph.compile()
         return self._graph
 
-    async def _select_agents(self, state: ResearchState) -> List[str]:
+    async def _select_agents(self, state: ResearchState) -> list[str]:
         query = state["query"]
         enabled = []
         if self.valves.ENABLE_KB_AGENT:
@@ -330,7 +328,7 @@ class Pipeline:
         except Exception:
             return self._heuristic_route(query, enabled)
 
-    def _heuristic_route(self, query: str, enabled: List[str]) -> List[str]:
+    def _heuristic_route(self, query: str, enabled: list[str]) -> list[str]:
         q = query.lower()
         selected = []
         gis_words = ["gis", "arcgis", "map", "maps", "layer", "coordinate", "координ", "карта", "слой", "гео", "геолог", "spatial", "polygon", "raster"]
@@ -351,7 +349,7 @@ class Pipeline:
                 selected.append("web")
         return selected
 
-    async def _kb_research(self, query: str, token: str) -> List[Dict[str, Any]]:
+    async def _kb_research(self, query: str, token: str) -> list[dict[str, Any]]:
         if not token:
             return [{"source": "Open WebUI KB", "content": "No OWUI token available; cannot query knowledge bases."}]
 
@@ -367,7 +365,7 @@ class Pipeline:
             *(self._search_knowledge_base(token, kb_id, query) for kb_id in kb_ids),
             return_exceptions=True,
         )
-        results: List[Dict[str, Any]] = []
+        results: list[dict[str, Any]] = []
         for kb_id, item in zip(kb_ids, batches):
             if isinstance(item, Exception):
                 results.append({"source": f"KB:{kb_id}", "content": f"Search failed: {type(item).__name__}: {item}"})
@@ -375,7 +373,7 @@ class Pipeline:
                 results.extend(item)
         return results[: self.valves.KB_TOP_K * max(1, len(kb_ids))]
 
-    async def _list_visible_knowledge_ids(self, token: str) -> List[str]:
+    async def _list_visible_knowledge_ids(self, token: str) -> list[str]:
         data = await self._owui_request("GET", "/api/v1/knowledge", token=token)
         items = data.get("data", data) if isinstance(data, dict) else data
         ids = []
@@ -385,7 +383,7 @@ class Pipeline:
                     ids.append(str(kb["id"]))
         return ids
 
-    async def _search_knowledge_base(self, token: str, kb_id: str, query: str) -> List[Dict[str, Any]]:
+    async def _search_knowledge_base(self, token: str, kb_id: str, query: str) -> list[dict[str, Any]]:
         # Try both known OWUI retrieval shapes; exact endpoint can vary by OWUI version.
         payloads = [
             ("/api/v1/retrieval/query/collection", {"collection_names": [kb_id], "query": query, "k": self.valves.KB_TOP_K}),
@@ -413,8 +411,8 @@ class Pipeline:
             raise last_error
         return []
 
-    def _normalize_retrieval_results(self, data: Any) -> List[Dict[str, Any]]:
-        chunks: List[Dict[str, Any]] = []
+    def _normalize_retrieval_results(self, data: Any) -> list[dict[str, Any]]:
+        chunks: list[dict[str, Any]] = []
 
         def add(content: Any, metadata: Optional[dict] = None, score: Any = None):
             if content is None:
@@ -446,7 +444,7 @@ class Pipeline:
                     add(item)
         return chunks
 
-    async def _web_research(self, query: str, token: str) -> List[Dict[str, Any]]:
+    async def _web_research(self, query: str, token: str) -> list[dict[str, Any]]:
         if not token:
             return [{"source": "OWUI Web Search", "content": "No OWUI token available; cannot call OWUI web search."}]
 
@@ -464,8 +462,8 @@ class Pipeline:
 
         return results or [{"source": "OWUI Web Search", "content": f"Raw response: {self._short_json(data)}"}]
 
-    def _normalize_web_results(self, data: Any) -> List[Dict[str, Any]]:
-        candidates: List[Any] = []
+    def _normalize_web_results(self, data: Any) -> list[dict[str, Any]]:
+        candidates: list[Any] = []
         if isinstance(data, dict):
             for key in ("results", "data", "documents", "sources"):
                 val = data.get(key)
@@ -496,7 +494,7 @@ class Pipeline:
                     results.append({"source": "web result", "content": text[:4000]})
         return results[:10]
 
-    async def _index_web_urls(self, token: str, urls: List[str]) -> None:
+    async def _index_web_urls(self, token: str, urls: list[str]) -> None:
         async def index_one(url: str):
             try:
                 await self._owui_request(
@@ -510,7 +508,7 @@ class Pipeline:
 
         await asyncio.gather(*(index_one(u) for u in urls if u), return_exceptions=True)
 
-    async def _gis_research(self, query: str) -> List[Dict[str, Any]]:
+    async def _gis_research(self, query: str) -> list[dict[str, Any]]:
         data = await self._gis_request("POST", self.valves.GIS_HEALTH_ENDPOINT, json_body={})
         prompt = (
             "You are a GIS research agent. Summarize whether the GIS API response is relevant "
@@ -560,7 +558,7 @@ class Pipeline:
                 answer += "\nErrors:\n" + "\n".join(f"- {e}" for e in errors)
         return answer
 
-    def _format_results(self, label: str, results: List[Dict[str, Any]]) -> List[str]:
+    def _format_results(self, label: str, results: list[dict[str, Any]]) -> list[str]:
         lines = []
         for i, r in enumerate(results, start=1):
             source = r.get("source", label)
@@ -576,7 +574,7 @@ class Pipeline:
 
     async def _chat_completion(
         self,
-        messages: List[Dict[str, str]],
+        messages: list[dict[str, str]],
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         json_mode: bool = False,
@@ -585,7 +583,7 @@ class Pipeline:
         headers = {"Content-Type": "application/json"}
         if self.valves.LLM_API_KEY:
             headers["Authorization"] = f"Bearer {self.valves.LLM_API_KEY}"
-        payload: Dict[str, Any] = {
+        payload: dict[str, Any] = {
             "model": self.valves.LLM_MODEL,
             "messages": messages,
             "temperature": self.valves.LLM_TEMPERATURE if temperature is None else temperature,
@@ -613,7 +611,7 @@ class Pipeline:
         method: str,
         path: str,
         token: str,
-        json_body: Optional[Dict[str, Any]] = None,
+        json_body: Optional[dict[str, Any]] = None,
     ) -> Any:
         base = self.valves.OWUI_BASE_URL.rstrip("/")
         url = f"{base}{path if path.startswith('/') else '/' + path}"
@@ -631,7 +629,7 @@ class Pipeline:
         self,
         method: str,
         path: str,
-        json_body: Optional[Dict[str, Any]] = None,
+        json_body: Optional[dict[str, Any]] = None,
     ) -> Any:
         base = self.valves.GIS_BASE_URL.rstrip("/")
         url = f"{base}{path if path.startswith('/') else '/' + path}"
@@ -652,14 +650,14 @@ class Pipeline:
         except Exception as exc:
             print(f"[pipeline] event emit failed: {exc}")
 
-    def _resolve_token(self, user: Optional[Dict[str, Any]]) -> str:
+    def _resolve_token(self, user: Optional[dict[str, Any]]) -> str:
         if self.valves.OWUI_SERVICE_TOKEN:
             return self.valves.OWUI_SERVICE_TOKEN
         if not user:
             return ""
         return str(user.get("token") or user.get("api_key") or user.get("access_token") or "")
 
-    def _latest_user_message(self, messages: List[Dict[str, Any]]) -> str:
+    def _latest_user_message(self, messages: list[dict[str, Any]]) -> str:
         for m in reversed(messages or []):
             if m.get("role") == "user":
                 content = m.get("content", "")
@@ -672,7 +670,7 @@ class Pipeline:
                 return str(content)
         return ""
 
-    def _extract_json(self, text: str) -> Dict[str, Any]:
+    def _extract_json(self, text: str) -> dict[str, Any]:
         text = text.strip()
         if text.startswith("{"):
             return json.loads(text)
@@ -681,11 +679,11 @@ class Pipeline:
             return json.loads(match.group(0))
         raise ValueError(f"No JSON object found in: {text[:200]}")
 
-    def _split_csv(self, value: str) -> List[str]:
+    def _split_csv(self, value: str) -> list[str]:
         return [x.strip() for x in (value or "").split(",") if x.strip()]
 
-    def _flatten_once(self, value: List[Any]) -> List[Any]:
-        out: List[Any] = []
+    def _flatten_once(self, value: list[Any]) -> list[Any]:
+        out: list[Any] = []
         for item in value:
             if isinstance(item, list):
                 out.extend(item)
