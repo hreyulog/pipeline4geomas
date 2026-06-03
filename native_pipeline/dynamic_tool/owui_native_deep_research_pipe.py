@@ -1,11 +1,16 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.1.1-external-llm-native-tool-loop-stable
+version: 0.1.2-builtin-knowledge-tools
 license: MIT
 required_open_webui_version: 0.7.0
 requirements: pydantic>=2.0.0, httpx>=0.27.0
 
 Native Open WebUI Pipe that runs a pure native function-calling tool loop.
+
+v0.1.2 changes:
+- Makes builtin Open WebUI knowledge tools the primary knowledge-search mechanism.
+- Does not rely on chat-attached Knowledge/files; attached files are ignored by default.
+- Defaults to builtin knowledge tools only, so the agent searches through tool calls instead of OWUI pre-RAG attachment injection.
 
 v0.1.1 changes:
 - Adds guardrails for repeated tool calls and non-informative tool results.
@@ -67,7 +72,11 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
     "notes": {"search_notes", "view_note", "write_note", "replace_note_content"},
     "code_interpreter": {"execute_code"},
     "calendar": {"search_calendar_events", "create_calendar_event", "update_calendar_event", "delete_calendar_event"},
+    "tasks": {"create_tasks", "update_task"},
+    "automations": {"create_automation", "update_automation", "list_automations", "toggle_automation", "delete_automation"},
+    "image": {"generate_image", "edit_image"},
 }
+
 
 CITATION_TOOLS: set[str] = {
     "search_web",
@@ -162,12 +171,13 @@ class Pipe:
         SYSTEM_PROMPT: str = Field(
             default=(
                 "You are OWUI Native Deep Research, a tool-using research assistant inside Open WebUI.\n\n"
-                "You receive the full chat history and a dynamic set of available Open WebUI tools.\n"
-                "Decide yourself whether tools are needed. For simple greetings, translations, rewrites, or general questions that do not require external/internal data, answer directly without calling tools.\n"
-                "For research, fact-checking, knowledge-base, web, GIS, file, or multi-step tasks, use the most relevant tools autonomously.\n"
+                "You receive the full chat history and a dynamic set of available Open WebUI builtin tools.\n"
+                "Do not rely on chat-attached Knowledge/files or pre-injected RAG context. If internal/fund/knowledge-base data is needed, use the builtin knowledge tools directly.\n"
+                "Prefer knowledge tools such as list_knowledge_bases, query_knowledge_bases, search_knowledge_files, query_knowledge_files, view_knowledge_file. Use them autonomously and stop once enough evidence is gathered.\n"
+                "For simple greetings, translations, rewrites, or general questions that do not require internal/external data, answer directly without calling tools.\n"
                 "Do not ask the user for confirmation before using tools.\n"
-                "Use only tool results and chat context for source-grounded claims. Distinguish current tool results from prior chat context.\n"
-                "If tool results are insufficient or conflicting, say so explicitly.\n"
+                "Use only current tool results and chat context for source-grounded claims. Distinguish current tool results from prior chat context.\n"
+                "If tool results are insufficient or access to knowledge bases appears limited, say so explicitly.\n"
                 "When using sources returned by tools, include a short Sources section with links or tool/source names when available.\n"
                 "Answer in the same language as the user unless asked otherwise."
             ),
@@ -176,25 +186,33 @@ class Pipe:
 
         AVAILABLE_TOOL_IDS: str = Field(
             default="",
-            description="Comma-separated regular tool IDs. Empty means use tools enabled in the chat UI via metadata['tool_ids'].",
+            description="Comma-separated regular tool IDs. Empty means use tools enabled in the chat UI via metadata['tool_ids']; ignored when ENABLE_REGULAR_TOOLS=False.",
         )
         EXCLUDED_TOOL_IDS: str = Field(
             default="",
             description="Comma-separated tool IDs to exclude. This Pipe excludes its own tool ID automatically when available.",
         )
 
-        ENABLE_REGULAR_TOOLS: bool = Field(default=True)
+        # Defaults for agentic knowledge-search mode. We intentionally do not use
+        # chat-attached Knowledge/files as the search mechanism. The model gets
+        # builtin knowledge tools and decides when to call them.
+        ENABLE_REGULAR_TOOLS: bool = Field(default=False, description="Load user-selected regular tools from metadata['tool_ids']. Default false for builtin-knowledge-only mode.")
         ENABLE_BUILTIN_TOOLS: bool = Field(default=True)
-        ENABLE_DIRECT_TOOL_SERVERS: bool = Field(default=True)
+        ENABLE_DIRECT_TOOL_SERVERS: bool = Field(default=False, description="Load direct tool servers from the request. Default false for cleaner builtin-knowledge mode.")
+        BUILTIN_KNOWLEDGE_TOOLS_ONLY: bool = Field(default=True, description="If true, expose only builtin knowledge tools to the LLM. Turn off to also expose enabled builtin web/time/etc. tools.")
+        IGNORE_ATTACHED_CHAT_FILES: bool = Field(default=True, description="If true, do not pass chat-attached files/knowledge to tools; forces agentic search via builtin knowledge tools.")
 
         ENABLE_TIME_TOOLS: bool = Field(default=False)
-        ENABLE_WEB_TOOLS: bool = Field(default=True)
+        ENABLE_WEB_TOOLS: bool = Field(default=False)
         ENABLE_KNOWLEDGE_TOOLS: bool = Field(default=True)
         ENABLE_CHAT_TOOLS: bool = Field(default=False)
         ENABLE_MEMORY_TOOLS: bool = Field(default=False)
         ENABLE_NOTES_TOOLS: bool = Field(default=False)
         ENABLE_CODE_INTERPRETER_TOOLS: bool = Field(default=False)
         ENABLE_CALENDAR_TOOLS: bool = Field(default=False)
+        ENABLE_TASK_TOOLS: bool = Field(default=False)
+        ENABLE_AUTOMATION_TOOLS: bool = Field(default=False)
+        ENABLE_IMAGE_TOOLS: bool = Field(default=False)
 
         APPLY_INLET_FILTERS: bool = Field(default=True)
         STREAM_FINAL_WITHOUT_TOOLS: bool = Field(
@@ -214,7 +232,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.1.1", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.1.2", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "builtin_knowledge_only": self.valves.BUILTIN_KNOWLEDGE_TOOLS_ONLY})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -250,6 +268,9 @@ class Pipe:
             "has_request": bool(__request__),
             "has_event_emitter": bool(__event_emitter__),
             "metadata_tool_ids_count": len(metadata.get("tool_ids", [])) if isinstance(metadata.get("tool_ids"), list) else 0,
+            "body_files_count": len(body.get("files", [])) if isinstance(body, dict) and isinstance(body.get("files"), list) else 0,
+            "reserved_files_count": len(__files__) if isinstance(__files__, list) else 0,
+            "ignore_attached_chat_files": self.valves.IGNORE_ATTACHED_CHAT_FILES,
             "kwargs_keys": list(kwargs.keys()),
         })
 
@@ -288,6 +309,9 @@ class Pipe:
             done=False,
         )
 
+        if self.valves.IGNORE_ATTACHED_CHAT_FILES and ((isinstance(__files__, list) and __files__) or (isinstance(body, dict) and body.get("files"))):
+            await self._emit(__event_emitter__, "ℹ️ Chat-attached files/Knowledge detected but ignored; using builtin knowledge tools instead", done=False)
+
         extra_params = {
             "__user__": __user__,
             "__event_emitter__": __event_emitter__,
@@ -299,7 +323,7 @@ class Pipe:
             "__message_id__": __message_id__ or metadata.get("message_id"),
             "__oauth_token__": __oauth_token__,
             "__messages__": messages,
-            "__files__": __files__ or body.get("files", []) if isinstance(body, dict) else [],
+            "__files__": [] if self.valves.IGNORE_ATTACHED_CHAT_FILES else ((__files__ or body.get("files", [])) if isinstance(body, dict) else (__files__ or [])),
         }
 
         tools_dict = await self._load_tools(
@@ -317,6 +341,8 @@ class Pipe:
             f"🧰 Available OWUI tools: {len(tool_names)}" + (f" ({', '.join(tool_names[:8])}{'…' if len(tool_names) > 8 else ''})" if tool_names else ""),
             done=False,
         )
+        if self.valves.BUILTIN_KNOWLEDGE_TOOLS_ONLY:
+            await self._emit(__event_emitter__, "📚 Knowledge mode: builtin knowledge tools only; chat attachments are ignored", done=False)
 
         if not tool_names:
             await self._emit(__event_emitter__, "ℹ️ No tools loaded; answering directly with the underlying model", done=False)
@@ -613,7 +639,12 @@ class Pipe:
         event_emitter: Optional[Callable[[dict], Any]],
     ) -> dict[str, Any]:
         tools_dict: dict[str, Any] = {}
-        metadata = metadata or {}
+        metadata = dict(metadata or {})
+        if self.valves.IGNORE_ATTACHED_CHAT_FILES:
+            metadata.pop("files", None)
+            metadata.pop("file_ids", None)
+            metadata.pop("knowledge", None)
+            metadata.pop("knowledge_ids", None)
 
         available_tool_ids = []
         if self.valves.AVAILABLE_TOOL_IDS.strip():
@@ -662,8 +693,11 @@ class Pipe:
                 builtins = await maybe_await(get_builtin_tools(request=request, extra_params=builtin_extra_params, features=features, model=model or {}))
                 disabled = self._disabled_builtin_tool_names()
                 loaded_names = []
+                knowledge_names = BUILTIN_TOOL_CATEGORIES.get("knowledge", set())
                 if isinstance(builtins, dict):
                     for name, tool in builtins.items():
+                        if self.valves.BUILTIN_KNOWLEDGE_TOOLS_ONLY and name not in knowledge_names:
+                            continue
                         if name in disabled:
                             continue
                         if name not in tools_dict:
@@ -978,6 +1012,12 @@ class Pipe:
             disabled |= BUILTIN_TOOL_CATEGORIES["code_interpreter"]
         if not self.valves.ENABLE_CALENDAR_TOOLS:
             disabled |= BUILTIN_TOOL_CATEGORIES["calendar"]
+        if not self.valves.ENABLE_TASK_TOOLS:
+            disabled |= BUILTIN_TOOL_CATEGORIES["tasks"]
+        if not self.valves.ENABLE_AUTOMATION_TOOLS:
+            disabled |= BUILTIN_TOOL_CATEGORIES["automations"]
+        if not self.valves.ENABLE_IMAGE_TOOLS:
+            disabled |= BUILTIN_TOOL_CATEGORIES["image"]
         return disabled
 
     def _resolve_model_id(self, body: dict[str, Any], metadata: dict[str, Any], model: Optional[dict[str, Any]]) -> str:
