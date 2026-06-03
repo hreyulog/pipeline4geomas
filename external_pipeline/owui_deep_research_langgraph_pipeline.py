@@ -1,11 +1,11 @@
 """
 title: OWUI Deep Research LangGraph Pipeline
 author: ChatGPT
-version: 0.1.5-event-emitter
+version: 0.1.6-external-event-api
 license: MIT
 requirements: httpx>=0.27.0, pydantic>=2.0.0, langgraph>=0.2.0
 
-MVP multi-agent research Pipeline for Open WebUI with UI status events:
+MVP multi-agent research Pipeline for Open WebUI with UI status events, including external Event API fallback:
 OWUI -> Pipeline -> LangGraph supervisor -> KB / Web / GIS nodes -> synthesis.
 
 Important compatibility note:
@@ -119,6 +119,34 @@ class Pipeline:
             default=True,
             description="Print a warning when the current Pipelines runner does not provide __event_emitter__.",
         )
+        ENABLE_EXTERNAL_EVENT_API: bool = Field(
+            default=True,
+            description="When __event_emitter__ is unavailable, try to POST status events back to Open WebUI via /api/v1/chats/{chat_id}/messages/{message_id}/event.",
+        )
+        EXTERNAL_EVENT_API_TOKEN: str = Field(
+            default=os.getenv("OWUI_EVENT_API_TOKEN", ""),
+            description="Optional token for Open WebUI event API. If empty, OWUI_SERVICE_TOKEN or current user token is used.",
+        )
+        EXTERNAL_EVENT_CHAT_ID: str = Field(
+            default=os.getenv("OWUI_EVENT_CHAT_ID", ""),
+            description="Optional debug/manual override for chat_id. Normally extracted from request metadata/headers.",
+        )
+        EXTERNAL_EVENT_MESSAGE_ID: str = Field(
+            default=os.getenv("OWUI_EVENT_MESSAGE_ID", ""),
+            description="Optional debug/manual override for message_id. Normally extracted from request metadata/headers.",
+        )
+        EXTERNAL_EVENT_PATH_TEMPLATE: str = Field(
+            default="/api/v1/chats/{chat_id}/messages/{message_id}/event",
+            description="Open WebUI event API path template.",
+        )
+        DEBUG_EVENT_CONTEXT: bool = Field(
+            default=True,
+            description="Print detected chat_id/message_id candidates for external event API debugging.",
+        )
+        PREFER_NATIVE_EVENT_EMITTER: bool = Field(
+            default=True,
+            description="If __event_emitter__ is provided, use it. External event API can still be used as fallback when missing.",
+        )
         USE_QUERY_DOC_FALLBACK: bool = Field(
             default=False,
             description="Call /api/v1/retrieval/query/doc after collection search returns no chunks. Disabled by default because some OWUI versions raise hybrid_bm25_weight errors.",
@@ -229,10 +257,16 @@ class Pipeline:
             "has_user": bool(__user__),
             "has_event_emitter": bool(__event_emitter__),
         })
-        if not __event_emitter__ and self.valves.WARN_WHEN_EVENT_EMITTER_MISSING:
+        # Build a UI event emitter. In native OWUI Functions/Pipes this will be the injected
+        # __event_emitter__. In external Pipelines it is usually missing, so v0.1.6 can
+        # optionally POST events back to OWUI's chat-message event API if chat_id/message_id
+        # are available in body/kwargs/metadata/headers.
+        ui_event_emitter = self._make_ui_event_emitter(body, __user__, __event_emitter__, kwargs)
+
+        if not __event_emitter__ and not ui_event_emitter and self.valves.WARN_WHEN_EVENT_EMITTER_MISSING:
             self._debug(
                 "event_emitter_missing",
-                "Current runner did not pass __event_emitter__; UI status pills will not be visible. stdout debug logs are still active.",
+                "No native __event_emitter__ and no external event API context. UI status pills will not be visible; stdout debug logs are still active.",
             )
 
         messages = body.get("messages", []) if isinstance(body, dict) else []
@@ -253,7 +287,7 @@ class Pipeline:
             "resolved_token": self._mask_token(token),
             "token_source": "OWUI_SERVICE_TOKEN" if self.valves.OWUI_SERVICE_TOKEN else "__user__ token/api_key/access_token or empty",
         })
-        await self._emit(__event_emitter__, "🧭 Routing request across research agents...", done=False)
+        await self._emit(ui_event_emitter, "🧭 Routing request across research agents...", done=False)
 
         state: ResearchState = {
             "query": query,
@@ -266,7 +300,7 @@ class Pipeline:
             "agent_notes": [],
             "errors": [],
             "started_at": time.time(),
-            "_event_emitter": __event_emitter__,
+            "_event_emitter": ui_event_emitter,
         }
 
         try:
@@ -275,12 +309,12 @@ class Pipeline:
                 graph.ainvoke(state, config={"recursion_limit": 20}),
                 timeout=self.valves.REQUEST_TIMEOUT_SECONDS,
             )
-            await self._emit(__event_emitter__, "✅ Research pipeline finished", done=True)
+            await self._emit(ui_event_emitter, "✅ Research pipeline finished", done=True)
             return result.get("final_answer") or "No final answer was produced."
         except Exception as exc:
             self._debug("PIPELINE FATAL ERROR", f"{type(exc).__name__}: {exc}")
             traceback.print_exc()
-            await self._emit(__event_emitter__, "❌ Research pipeline failed", done=True)
+            await self._emit(ui_event_emitter, "❌ Research pipeline failed", done=True)
             return f"Pipeline error: {type(exc).__name__}: {exc}"
 
     def _normalize_pipe_args(self, body, __user__, __event_emitter__, args, kwargs):
@@ -875,6 +909,219 @@ class Pipeline:
             })
             traceback.print_exc()
             raise
+
+    def _make_ui_event_emitter(self, body: Any, user: Optional[dict[str, Any]], native_event_emitter: Any, kwargs: dict[str, Any]):
+        """Return a callable emitter for UI status events.
+
+        Priority:
+        1) Native __event_emitter__ when provided by OWUI Function/Pipe runtime.
+        2) External Open WebUI event API fallback when the external Pipelines runner
+           exposes chat_id and message_id via body/metadata/headers, or when manual
+           debug overrides are configured in Valves.
+        """
+        emitters = []
+        if native_event_emitter and self.valves.PREFER_NATIVE_EVENT_EMITTER:
+            emitters.append(native_event_emitter)
+
+        external = self._build_external_event_api_emitter(body, user, kwargs)
+        if external:
+            emitters.append(external)
+
+        if not emitters:
+            return None
+        if len(emitters) == 1:
+            return emitters[0]
+
+        async def combined(payload: dict[str, Any]):
+            for emitter in emitters:
+                try:
+                    result = emitter(payload)
+                    if hasattr(result, "__await__"):
+                        await result
+                except Exception as exc:
+                    self._debug("combined_event_emitter_failed", f"{type(exc).__name__}: {exc}")
+        return combined
+
+    def _build_external_event_api_emitter(self, body: Any, user: Optional[dict[str, Any]], kwargs: dict[str, Any]):
+        if not self.valves.ENABLE_EXTERNAL_EVENT_API:
+            return None
+
+        ctx = self._extract_external_event_context(body, user, kwargs)
+        chat_id = ctx.get("chat_id")
+        message_id = ctx.get("message_id")
+        token = (
+            self.valves.EXTERNAL_EVENT_API_TOKEN
+            or self.valves.OWUI_SERVICE_TOKEN
+            or self._resolve_token(user)
+        )
+
+        if self.valves.DEBUG_EVENT_CONTEXT:
+            self._debug("external_event_context", {
+                "chat_id": self._short_id(chat_id or ""),
+                "message_id": self._short_id(message_id or ""),
+                "chat_id_source": ctx.get("chat_id_source", "<missing>"),
+                "message_id_source": ctx.get("message_id_source", "<missing>"),
+                "token": self._mask_token(token),
+                "manual_chat_id_set": bool(self.valves.EXTERNAL_EVENT_CHAT_ID),
+                "manual_message_id_set": bool(self.valves.EXTERNAL_EVENT_MESSAGE_ID),
+                "body_keys": list(body.keys()) if isinstance(body, dict) else type(body).__name__,
+                "kwargs_keys": list(kwargs.keys()),
+            })
+
+        if not chat_id or not message_id or not token:
+            self._debug("external_event_api_unavailable", {
+                "reason": "missing chat_id/message_id/token",
+                "has_chat_id": bool(chat_id),
+                "has_message_id": bool(message_id),
+                "has_token": bool(token),
+                "hint": "External Pipelines only gets user_message/model_id/messages in many OWUI versions. Enable forwarded metadata/headers or use native Function/Pipe for guaranteed __event_emitter__.",
+            })
+            return None
+
+        base = self.valves.OWUI_BASE_URL.rstrip("/")
+        path = self.valves.EXTERNAL_EVENT_PATH_TEMPLATE.format(chat_id=chat_id, message_id=message_id)
+        url = f"{base}{path if path.startswith('/') else '/' + path}"
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+
+        async def external_emit(payload: dict[str, Any]):
+            # The external endpoint expects the same event payload shape used by
+            # __event_emitter__, e.g. {"type":"status","data":{...}}.
+            try:
+                async with httpx.AsyncClient(timeout=min(30.0, float(self.valves.REQUEST_TIMEOUT_SECONDS))) as client:
+                    resp = await client.post(url, headers=headers, json=payload)
+                    self._debug("external_event_api_response", {
+                        "status_code": resp.status_code,
+                        "url": url,
+                        "payload_type": payload.get("type"),
+                        "description": (payload.get("data") or {}).get("description", "")[:160],
+                        "response_preview": resp.text[:500],
+                    })
+                    resp.raise_for_status()
+            except Exception as exc:
+                self._debug("external_event_api_error", {
+                    "url": url,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "payload_preview": self._short_json(payload, 1000),
+                })
+        return external_emit
+
+    def _extract_external_event_context(self, body: Any, user: Optional[dict[str, Any]], kwargs: dict[str, Any]) -> dict[str, str]:
+        ctx: dict[str, str] = {}
+
+        # Manual overrides are useful for proving the event API path works, but
+        # message_id is turn-specific, so this is not a production mechanism.
+        if self.valves.EXTERNAL_EVENT_CHAT_ID:
+            ctx["chat_id"] = self.valves.EXTERNAL_EVENT_CHAT_ID
+            ctx["chat_id_source"] = "Valves.EXTERNAL_EVENT_CHAT_ID"
+        if self.valves.EXTERNAL_EVENT_MESSAGE_ID:
+            ctx["message_id"] = self.valves.EXTERNAL_EVENT_MESSAGE_ID
+            ctx["message_id_source"] = "Valves.EXTERNAL_EVENT_MESSAGE_ID"
+
+        if ctx.get("chat_id") and ctx.get("message_id"):
+            return ctx
+
+        dict_sources: list[tuple[str, Any]] = []
+        dict_sources.append(("kwargs", kwargs))
+        if isinstance(body, dict):
+            dict_sources.append(("body", body))
+            for k in ("metadata", "__metadata__", "meta", "params", "request", "event", "chat", "message"):
+                if isinstance(body.get(k), dict):
+                    dict_sources.append((f"body.{k}", body.get(k)))
+        if isinstance(user, dict):
+            dict_sources.append(("user", user))
+        for k in ("metadata", "__metadata__", "meta", "params", "request", "event", "chat", "message"):
+            if isinstance(kwargs.get(k), dict):
+                dict_sources.append((f"kwargs.{k}", kwargs.get(k)))
+
+        # Direct key search first.
+        chat_keys = ["chat_id", "chatId", "chat-id", "conversation_id", "conversationId", "conversation-id"]
+        message_keys = [
+            "message_id", "messageId", "message-id", "response_message_id", "responseMessageId",
+            "assistant_message_id", "assistantMessageId", "current_message_id", "currentMessageId",
+        ]
+        for source_name, obj in dict_sources:
+            if not isinstance(obj, dict):
+                continue
+            if not ctx.get("chat_id"):
+                val, key = self._first_key_recursive(obj, chat_keys)
+                if val:
+                    ctx["chat_id"] = str(val)
+                    ctx["chat_id_source"] = f"{source_name}.{key}"
+            if not ctx.get("message_id"):
+                val, key = self._first_key_recursive(obj, message_keys)
+                if val:
+                    ctx["message_id"] = str(val)
+                    ctx["message_id_source"] = f"{source_name}.{key}"
+            if ctx.get("chat_id") and ctx.get("message_id"):
+                return ctx
+
+        # Try request headers if the runner forwards a request object.
+        req = kwargs.get("__request__") or kwargs.get("request")
+        headers = self._extract_headers(req)
+        if isinstance(body, dict):
+            body_headers = body.get("headers") or body.get("request_headers")
+            if isinstance(body_headers, dict):
+                headers.update({str(k).lower(): str(v) for k, v in body_headers.items()})
+
+        if headers:
+            chat_header_keys = [
+                "x-openwebui-chat-id", "x-open-webui-chat-id", "x-owui-chat-id",
+                "x-chat-id", "chat-id", "chat_id",
+            ]
+            message_header_keys = [
+                "x-openwebui-message-id", "x-open-webui-message-id", "x-owui-message-id",
+                "x-message-id", "message-id", "message_id",
+            ]
+            if not ctx.get("chat_id"):
+                for k in chat_header_keys:
+                    if headers.get(k):
+                        ctx["chat_id"] = headers[k]
+                        ctx["chat_id_source"] = f"header.{k}"
+                        break
+            if not ctx.get("message_id"):
+                for k in message_header_keys:
+                    if headers.get(k):
+                        ctx["message_id"] = headers[k]
+                        ctx["message_id_source"] = f"header.{k}"
+                        break
+
+        return ctx
+
+    def _first_key_recursive(self, obj: Any, keys: list[str], max_depth: int = 4, _depth: int = 0):
+        if _depth > max_depth:
+            return None, ""
+        if isinstance(obj, dict):
+            for k in keys:
+                if k in obj and obj[k] not in (None, ""):
+                    return obj[k], k
+            for k, v in obj.items():
+                val, found_key = self._first_key_recursive(v, keys, max_depth, _depth + 1)
+                if val:
+                    return val, f"{k}.{found_key}"
+        elif isinstance(obj, list):
+            for i, item in enumerate(obj[:10]):
+                val, found_key = self._first_key_recursive(item, keys, max_depth, _depth + 1)
+                if val:
+                    return val, f"[{i}].{found_key}"
+        return None, ""
+
+    def _extract_headers(self, request_obj: Any) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if not request_obj:
+            return headers
+        raw = None
+        try:
+            raw = getattr(request_obj, "headers", None)
+        except Exception:
+            raw = None
+        if raw is None and isinstance(request_obj, dict):
+            raw = request_obj.get("headers")
+        try:
+            if raw:
+                headers = {str(k).lower(): str(v) for k, v in dict(raw).items()}
+        except Exception:
+            pass
+        return headers
 
     async def _emit(self, event_emitter, description: str, done: bool = False, hidden: bool = False, extra: Optional[dict[str, Any]] = None):
         if not self.valves.ENABLE_UI_STATUS_EVENTS:
