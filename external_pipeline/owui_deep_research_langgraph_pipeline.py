@@ -1,11 +1,11 @@
 """
 title: OWUI Deep Research LangGraph Pipeline
 author: ChatGPT
-version: 0.1.4-debugfix
+version: 0.1.5-event-emitter
 license: MIT
 requirements: httpx>=0.27.0, pydantic>=2.0.0, langgraph>=0.2.0
 
-MVP multi-agent research Pipeline for Open WebUI:
+MVP multi-agent research Pipeline for Open WebUI with UI status events:
 OWUI -> Pipeline -> LangGraph supervisor -> KB / Web / GIS nodes -> synthesis.
 
 Important compatibility note:
@@ -106,6 +106,18 @@ class Pipeline:
         BYPASS_TITLE_GENERATION_TASKS: bool = Field(
             default=True,
             description="Bypass research graph for Open WebUI automatic chat-title generation prompts.",
+        )
+        ENABLE_UI_STATUS_EVENTS: bool = Field(
+            default=True,
+            description="Emit Open WebUI status events via __event_emitter__ when the runner provides it.",
+        )
+        VERBOSE_UI_TOOL_EVENTS: bool = Field(
+            default=True,
+            description="Show detailed agent/tool/endpoint status events in the chat UI.",
+        )
+        WARN_WHEN_EVENT_EMITTER_MISSING: bool = Field(
+            default=True,
+            description="Print a warning when the current Pipelines runner does not provide __event_emitter__.",
         )
         USE_QUERY_DOC_FALLBACK: bool = Field(
             default=False,
@@ -217,6 +229,11 @@ class Pipeline:
             "has_user": bool(__user__),
             "has_event_emitter": bool(__event_emitter__),
         })
+        if not __event_emitter__ and self.valves.WARN_WHEN_EVENT_EMITTER_MISSING:
+            self._debug(
+                "event_emitter_missing",
+                "Current runner did not pass __event_emitter__; UI status pills will not be visible. stdout debug logs are still active.",
+            )
 
         messages = body.get("messages", []) if isinstance(body, dict) else []
         query = self._latest_user_message(messages)
@@ -328,8 +345,9 @@ class Pipeline:
             self._debug("node:kb:start", {"token": self._mask_token(state.get("user_token", ""))})
             await self._emit(state.get("_event_emitter"), "📚 Searching Open WebUI knowledge bases...", done=False)
             try:
-                results = await self._kb_research(state["query"], state.get("user_token", ""))
+                results = await self._kb_research(state["query"], state.get("user_token", ""), state.get("_event_emitter"))
                 self._debug("node:kb:done", {"results_count": len(results), "results_preview": self._short_json(results, 1200)})
+                await self._emit(state.get("_event_emitter"), f"✅ KB Agent finished: {len(results)} result(s)", done=False)
                 return {"kb_results": results, "agent_notes": [f"KB agent returned {len(results)} item(s)."]}
             except Exception as exc:
                 self._debug("node:kb:error", f"{type(exc).__name__}: {exc}")
@@ -340,8 +358,9 @@ class Pipeline:
             self._debug("node:web:start", {"token": self._mask_token(state.get("user_token", ""))})
             await self._emit(state.get("_event_emitter"), "🌐 Running OWUI web search...", done=False)
             try:
-                results = await self._web_research(state["query"], state.get("user_token", ""))
+                results = await self._web_research(state["query"], state.get("user_token", ""), state.get("_event_emitter"))
                 self._debug("node:web:done", {"results_count": len(results), "results_preview": self._short_json(results, 1200)})
+                await self._emit(state.get("_event_emitter"), f"✅ Web Agent finished: {len(results)} source(s)", done=False)
                 return {"web_results": results, "agent_notes": [f"Web agent returned {len(results)} item(s)."]}
             except Exception as exc:
                 self._debug("node:web:error", f"{type(exc).__name__}: {exc}")
@@ -352,8 +371,9 @@ class Pipeline:
             self._debug("node:gis:start", {"GIS_BASE_URL": self.valves.GIS_BASE_URL, "endpoint": self.valves.GIS_HEALTH_ENDPOINT})
             await self._emit(state.get("_event_emitter"), "🗺️ Querying GIS REST API...", done=False)
             try:
-                results = await self._gis_research(state["query"])
+                results = await self._gis_research(state["query"], state.get("_event_emitter"))
                 self._debug("node:gis:done", {"results_count": len(results), "results_preview": self._short_json(results, 1200)})
+                await self._emit(state.get("_event_emitter"), f"✅ GIS Agent finished: {len(results)} result(s)", done=False)
                 return {"gis_results": results, "agent_notes": [f"GIS agent returned {len(results)} item(s)."]}
             except Exception as exc:
                 self._debug("node:gis:error", f"{type(exc).__name__}: {exc}")
@@ -370,6 +390,7 @@ class Pipeline:
             await self._emit(state.get("_event_emitter"), "🧩 Synthesizing final answer...", done=False)
             answer = await self._synthesize(state)
             self._debug("node:synthesis:done", {"answer_preview": answer[:1200]})
+            await self._emit(state.get("_event_emitter"), "✅ Synthesis Agent finished", done=False)
             return {"final_answer": answer}
 
         graph = StateGraph(ResearchState)
@@ -455,7 +476,7 @@ class Pipeline:
                 selected.append("web")
         return selected
 
-    async def _kb_research(self, query: str, token: str) -> list[dict[str, Any]]:
+    async def _kb_research(self, query: str, token: str, event_emitter=None) -> list[dict[str, Any]]:
         self._debug("kb_research:start", {"query": query[:300], "token": self._mask_token(token)})
         if not token:
             self._debug("kb_research:no_token", "No OWUI token available")
@@ -464,7 +485,7 @@ class Pipeline:
         kb_ids = self._split_csv(self.valves.DEFAULT_KNOWLEDGE_IDS)
         self._debug("kb_research:default_kb_ids", kb_ids)
         if not kb_ids:
-            kb_ids = await self._list_visible_knowledge_ids(token)
+            kb_ids = await self._list_visible_knowledge_ids(token, event_emitter)
             self._debug("kb_research:visible_kb_ids", kb_ids)
             kb_ids = kb_ids[: max(0, self.valves.KB_MAX_AUTO_KB)]
             self._debug("kb_research:limited_kb_ids", kb_ids)
@@ -473,7 +494,7 @@ class Pipeline:
             return [{"source": "Open WebUI KB", "content": "No knowledge bases configured or visible to the current user."}]
 
         batches = await asyncio.gather(
-            *(self._search_knowledge_base(token, kb_id, query) for kb_id in kb_ids),
+            *(self._search_knowledge_base(token, kb_id, query, event_emitter) for kb_id in kb_ids),
             return_exceptions=True,
         )
         results: list[dict[str, Any]] = []
@@ -484,8 +505,9 @@ class Pipeline:
                 results.extend(item)
         return results[: self.valves.KB_TOP_K * max(1, len(kb_ids))]
 
-    async def _list_visible_knowledge_ids(self, token: str) -> list[str]:
+    async def _list_visible_knowledge_ids(self, token: str, event_emitter=None) -> list[str]:
         self._debug("list_visible_knowledge_ids:start", {"path": "/api/v1/knowledge"})
+        await self._emit(event_emitter, "📚 KB Agent → GET /api/v1/knowledge", done=False)
         data = await self._owui_request("GET", "/api/v1/knowledge", token=token)
         self._debug("list_visible_knowledge_ids:raw", self._short_json(data, 3000))
         items = data.get("data", data) if isinstance(data, dict) else data
@@ -495,9 +517,10 @@ class Pipeline:
                 if isinstance(kb, dict) and kb.get("id"):
                     ids.append(str(kb["id"]))
         self._debug("list_visible_knowledge_ids:ids", ids)
+        await self._emit(event_emitter, f"📚 KB Agent ← visible KBs: {len(ids)}", done=False)
         return ids
 
-    async def _search_knowledge_base(self, token: str, kb_id: str, query: str) -> list[dict[str, Any]]:
+    async def _search_knowledge_base(self, token: str, kb_id: str, query: str, event_emitter=None) -> list[dict[str, Any]]:
         self._debug("search_knowledge_base:start", {"kb_id": kb_id, "query": query[:300]})
         base_payload = {
             "query": query,
@@ -516,10 +539,14 @@ class Pipeline:
         for path, payload in payloads:
             try:
                 self._debug("search_knowledge_base:request", {"path": path, "payload": payload})
+                if self.valves.VERBOSE_UI_TOOL_EVENTS:
+                    await self._emit(event_emitter, f"📚 KB Agent → POST {path} (kb={self._short_id(kb_id)})", done=False)
                 data = await self._owui_request("POST", path, token=token, json_body=payload)
                 self._debug("search_knowledge_base:raw_response", self._short_json(data, 3000))
                 chunks = self._normalize_retrieval_results(data)
                 self._debug("search_knowledge_base:chunks", {"path": path, "chunks_count": len(chunks)})
+                if self.valves.VERBOSE_UI_TOOL_EVENTS:
+                    await self._emit(event_emitter, f"📚 KB Agent ← {len(chunks)} chunk(s) from {path}", done=False)
                 if chunks:
                     return [
                         {
@@ -533,6 +560,7 @@ class Pipeline:
             except Exception as exc:
                 last_error = exc
                 self._debug("search_knowledge_base:request_failed", {"path": path, "error": f"{type(exc).__name__}: {exc}"})
+                await self._emit(event_emitter, f"⚠️ KB Agent tool failed: {path} ({type(exc).__name__})", done=False)
                 traceback.print_exc()
                 continue
 
@@ -573,12 +601,14 @@ class Pipeline:
                     add(item)
         return chunks
 
-    async def _web_research(self, query: str, token: str) -> list[dict[str, Any]]:
+    async def _web_research(self, query: str, token: str, event_emitter=None) -> list[dict[str, Any]]:
         self._debug("web_research:start", {"query": query[:300], "token": self._mask_token(token), "endpoint": self.valves.WEB_SEARCH_ENDPOINT})
         if not token:
             self._debug("web_research:no_token", "No OWUI token available")
             return [{"source": "OWUI Web Search", "content": "No OWUI token available; cannot call OWUI web search."}]
 
+        if self.valves.VERBOSE_UI_TOOL_EVENTS:
+            await self._emit(event_emitter, f"🌐 Web Agent → POST {self.valves.WEB_SEARCH_ENDPOINT}", done=False)
         data = await self._owui_request(
             "POST",
             self.valves.WEB_SEARCH_ENDPOINT,
@@ -588,6 +618,8 @@ class Pipeline:
         self._debug("web_research:raw_response", self._short_json(data, 3000))
         results = self._normalize_web_results(data)
         self._debug("web_research:normalized", {"results_count": len(results), "preview": self._short_json(results, 1200)})
+        if self.valves.VERBOSE_UI_TOOL_EVENTS:
+            await self._emit(event_emitter, f"🌐 Web Agent ← {len(results)} source(s)", done=False)
 
         if self.valves.INDEX_WEB_RESULTS:
             urls = [r.get("url") for r in results if r.get("url")]
@@ -643,11 +675,15 @@ class Pipeline:
 
         await asyncio.gather(*(index_one(u) for u in urls if u), return_exceptions=True)
 
-    async def _gis_research(self, query: str) -> list[dict[str, Any]]:
+    async def _gis_research(self, query: str, event_emitter=None) -> list[dict[str, Any]]:
         self._debug("gis_research:start", {"query": query[:300], "base_url": self.valves.GIS_BASE_URL, "endpoint": self.valves.GIS_HEALTH_ENDPOINT})
+        if self.valves.VERBOSE_UI_TOOL_EVENTS:
+            await self._emit(event_emitter, f"🗺️ GIS Agent → POST {self.valves.GIS_HEALTH_ENDPOINT}", done=False)
         data = await self._gis_request("POST", self.valves.GIS_HEALTH_ENDPOINT, json_body={})
         self._debug("gis_research:raw_response", self._short_json(data, 3000))
         projects = data.get("projects", []) if isinstance(data, dict) else []
+        if self.valves.VERBOSE_UI_TOOL_EVENTS:
+            await self._emit(event_emitter, f"🗺️ GIS Agent ← {len(projects) if isinstance(projects, list) else 0} project(s)", done=False)
         if isinstance(projects, list) and projects:
             lines = []
             for p in projects[:20]:
@@ -840,15 +876,26 @@ class Pipeline:
             traceback.print_exc()
             raise
 
-    async def _emit(self, event_emitter, description: str, done: bool = False):
+    async def _emit(self, event_emitter, description: str, done: bool = False, hidden: bool = False, extra: Optional[dict[str, Any]] = None):
+        if not self.valves.ENABLE_UI_STATUS_EVENTS:
+            return
         if not event_emitter:
             return
+        payload = {"type": "status", "data": {"description": description, "done": done, "hidden": hidden}}
+        if extra:
+            payload["data"].update(extra)
         try:
-            maybe = event_emitter({"type": "status", "data": {"description": description, "done": done}})
+            maybe = event_emitter(payload)
             if hasattr(maybe, "__await__"):
                 await maybe
         except Exception as exc:
-            print(f"[pipeline] event emit failed: {exc}")
+            print(f"[pipeline] event emit failed: {exc}", flush=True)
+
+    def _short_id(self, value: str, n: int = 8) -> str:
+        value = str(value or "")
+        if len(value) <= n * 2 + 3:
+            return value
+        return f"{value[:n]}…{value[-n:]}"
 
     def _debug(self, label: str, data: Any = None):
         if not getattr(self.valves, "DEBUG_PRINTS", True):
