@@ -1,0 +1,35 @@
+# pipeline4geomas
+
+Open WebUI research pipeline experiments for GeoMAS-oriented knowledge, web, and GIS workflows.
+
+The repository keeps only the current canonical pipeline files in the working tree. Earlier versions are preserved as individual Git commits, so the history can be used as the version archive.
+
+## Files
+
+- `external_pipeline/owui_deep_research_langgraph_pipeline.py`  
+  External Open WebUI Pipeline backed by a LangGraph-style supervisor with KB, web, GIS, and synthesis steps. Current version: `0.1.9-backend-progress`.
+
+- `native_pipeline/owui_native_deep_research_pipe.py`  
+  Native Open WebUI Pipe implementation using built-in Open WebUI pipe/function behavior. Current version: `0.0.6-native-followup-routing`.
+
+- `native_pipeline/dynamic_tool/owui_native_deep_research_pipe.py`  
+  Native Open WebUI Pipe implementation with a dynamic tool loop. Current version: `0.1.4-query-planner-hyde`.
+
+## Version History
+
+Each historical source snapshot was committed as a separate version step:
+
+- External pipeline: `0.1.0` through `0.1.9`
+- Native pipeline: `v001` through `v006`
+- Dynamic tool pipeline: `v007`, `v008`, and `v010` through `v014`
+
+Use Git history to inspect or restore a specific version, for example:
+
+```bash
+git log --oneline -- external_pipeline/owui_deep_research_langgraph_pipeline.py
+git show <commit>:external_pipeline/owui_deep_research_langgraph_pipeline.py
+```
+
+## Local Configuration
+
+Runtime secrets and deployment-specific values should stay outside the repository. In this workspace, `config.txt` is intentionally excluded locally because it contains service tokens and knowledge IDs.
