@@ -1,7 +1,7 @@
 """
 title: OWUI Native Deep Research Pipe
 author: ChatGPT
-version: 0.0.1-native-event-emitter
+version: 0.0.2-native-event-emitter-ui-knowledge
 license: MIT
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
@@ -20,6 +20,10 @@ Why this version exists:
 
 Architecture:
 User -> Native Pipe -> Supervisor -> KB Agent + Web Agent + GIS Agent -> Synthesis
+
+Knowledge selection:
+- Prefer Knowledge selected in the Open WebUI chat/model UI when it is passed via body["files"], __files__, or __metadata__["files"].
+- Fall back to DEFAULT_KNOWLEDGE_IDS when UI selection is absent.
 
 This version intentionally avoids LangGraph so it is easier to run inside the
 Open WebUI main container. Multi-agent fan-out is implemented with asyncio.gather.
@@ -42,8 +46,8 @@ class Pipe:
         PIPE_NAME: str = Field(default="OWUI Native Deep Research Pipe")
 
         LLM_BASE_URL: str = Field(
-            default=os.getenv("AGENT_LLM_BASE_URL", os.getenv("VLLM_BASE_URL", "http://host.docker.internal:11436/v1")),
-            description="OpenAI-compatible base URL, e.g. http://host.docker.internal:11436/v1 or https://openrouter.ai/api/v1.",
+            default=os.getenv("AGENT_LLM_BASE_URL", os.getenv("VLLM_BASE_URL", "http://127.0.0.1:11436/v1")),
+            description="OpenAI-compatible base URL, e.g. http://127.0.0.1:11436/v1, http://host.docker.internal:11436/v1, or https://openrouter.ai/api/v1.",
         )
         LLM_API_KEY: str = Field(
             default=os.getenv("AGENT_LLM_API_KEY", os.getenv("VLLM_API_KEY", "EMPTY")),
@@ -57,19 +61,27 @@ class Pipe:
         LLM_MAX_TOKENS: int = Field(default=4096)
 
         OWUI_BASE_URL: str = Field(
-            default=os.getenv("OWUI_BASE_URL", "http://127.0.0.1:8080"),
-            description="Open WebUI base URL as seen from the Open WebUI process itself. If this Pipe runs inside Open WebUI, http://127.0.0.1:8080 often works.",
+            default=os.getenv("OWUI_BASE_URL", "http://87.228.65.110:8503"),
+            description="Open WebUI base URL as seen from the Pipe. Default is the currently verified OWUI URL.",
         )
         OWUI_SERVICE_TOKEN: str = Field(
             default=os.getenv("OWUI_SERVICE_TOKEN", ""),
             description="Recommended: admin/service API key or JWT for OWUI API calls. If empty, this Pipe tries __user__ token fields.",
         )
         DEFAULT_KNOWLEDGE_IDS: str = Field(
-            default=os.getenv("DEFAULT_KNOWLEDGE_IDS", ""),
-            description="Comma-separated retrieval collection / knowledge IDs. Strongly recommended, because some OWUI deployments return SPA HTML for /api/v1/knowledge.",
+            default=os.getenv("DEFAULT_KNOWLEDGE_IDS", "2a0b4bcd-aa58-452e-a01d-e90cd16a3229"),
+            description="Fallback comma-separated retrieval collection / knowledge IDs. UI-selected Knowledge is preferred when available.",
         )
         KB_TOP_K: int = Field(default=5)
         KB_MAX_AUTO_KB: int = Field(default=3)
+        PREFER_UI_SELECTED_KNOWLEDGE: bool = Field(
+            default=True,
+            description="Prefer Knowledge selected in the Open WebUI chat/model UI when body['files'], __files__, or __metadata__['files'] contains collection IDs.",
+        )
+        FALLBACK_TO_DEFAULT_KNOWLEDGE_IDS: bool = Field(
+            default=True,
+            description="Use DEFAULT_KNOWLEDGE_IDS when no UI-selected Knowledge IDs are found.",
+        )
         OWUI_HYBRID_BM25_WEIGHT: float = Field(default=0.5)
 
         ENABLE_KB_AGENT: bool = Field(default=True)
@@ -81,7 +93,7 @@ class Pipe:
         )
 
         WEB_SEARCH_ENDPOINT: str = Field(default="/api/v1/retrieval/process/web/search")
-        GIS_BASE_URL: str = Field(default=os.getenv("GIS_BASE_URL", "http://host.docker.internal:10002"))
+        GIS_BASE_URL: str = Field(default=os.getenv("GIS_BASE_URL", "http://127.0.0.1:10002"))
         GIS_LIST_PROJECTS_ENDPOINT: str = Field(default="/list_projects")
 
         REQUEST_TIMEOUT_SECONDS: float = Field(default=120.0)
@@ -116,6 +128,7 @@ class Pipe:
         __event_emitter__=None,
         __metadata__: Optional[dict[str, Any]] = None,
         __messages__: Optional[list[dict[str, Any]]] = None,
+        __files__: Optional[list[dict[str, Any]]] = None,
         __chat_id__: Optional[str] = None,
         __message_id__: Optional[str] = None,
         __request__=None,
@@ -135,6 +148,9 @@ class Pipe:
             "message_id": self._short_id(__message_id__ or ((__metadata__ or {}).get("message_id"))),
             "messages_count": len(messages),
             "kwargs_keys": list(kwargs.keys()),
+            "body_files_count": len(body.get("files", [])) if isinstance(body, dict) and isinstance(body.get("files"), list) else 0,
+            "metadata_files_count": len((__metadata__ or {}).get("files", [])) if isinstance((__metadata__ or {}).get("files", []), list) else 0,
+            "reserved_files_count": len(__files__ or []),
         })
 
         if self.valves.BYPASS_TITLE_GENERATION_TASKS and self._is_title_generation_task(query):
@@ -147,6 +163,9 @@ class Pipe:
             return "Error: no user message found in request body."
 
         token = self._resolve_token(__user__)
+        selected_knowledge_ids = self._extract_selected_knowledge_ids(body, __metadata__, __files__)
+        if selected_knowledge_ids:
+            self._debug("selected_knowledge_ids_from_ui", selected_knowledge_ids)
         await self._emit(__event_emitter__, "🧭 Deep Research Pipe started", done=False)
         await self._emit(__event_emitter__, "🧭 Routing request across KB/Web/GIS agents…", done=False)
 
@@ -156,7 +175,7 @@ class Pipe:
         tasks = []
         task_names = []
         if "kb" in selected_agents:
-            tasks.append(self._run_kb_agent(query, token, __event_emitter__))
+            tasks.append(self._run_kb_agent(query, token, selected_knowledge_ids, __event_emitter__))
             task_names.append("kb")
         if "web" in selected_agents:
             tasks.append(self._run_web_agent(query, token, __event_emitter__))
@@ -275,21 +294,116 @@ class Pipe:
                 selected.append("web")
         return selected
 
-    async def _run_kb_agent(self, query: str, token: str, event_emitter=None) -> dict[str, Any]:
+    def _extract_selected_knowledge_ids(
+        self,
+        body: Any,
+        metadata: Optional[dict[str, Any]] = None,
+        reserved_files: Optional[list[dict[str, Any]]] = None,
+    ) -> list[str]:
+        """Best-effort extraction of Knowledge IDs selected in Open WebUI UI.
+
+        In native Open WebUI Pipes, selected files/knowledge can appear in multiple
+        places depending on OWUI version and how the user attached them:
+        - body["files"]
+        - __metadata__["files"]
+        - __files__
+
+        Knowledge collections are usually represented as type=collection/knowledge
+        with an id/collection_name/collection_id. This function intentionally avoids
+        assuming one exact schema and recursively searches common shapes.
+        """
+        sources: list[Any] = []
+        if isinstance(body, dict):
+            sources.append(body.get("files"))
+            sources.append((body.get("metadata") or {}).get("files") if isinstance(body.get("metadata"), dict) else None)
+            sources.append(body.get("knowledge"))
+            sources.append(body.get("knowledge_ids"))
+        if isinstance(metadata, dict):
+            sources.append(metadata.get("files"))
+            sources.append(metadata.get("knowledge"))
+            sources.append(metadata.get("knowledge_ids"))
+        if reserved_files:
+            sources.append(reserved_files)
+
+        ids: list[str] = []
+
+        def add_candidate(value: Any):
+            if value is None:
+                return
+            if isinstance(value, list):
+                for v in value:
+                    add_candidate(v)
+                return
+            if isinstance(value, tuple):
+                for v in value:
+                    add_candidate(v)
+                return
+            if isinstance(value, str):
+                v = value.strip()
+                if v and v != "-" and not v.startswith("http://") and not v.startswith("https://"):
+                    ids.append(v)
+                return
+            if not isinstance(value, dict):
+                return
+
+            t = str(value.get("type") or value.get("kind") or value.get("source") or "").lower()
+            looks_like_knowledge = any(x in t for x in ("collection", "knowledge", "doc", "file"))
+
+            for key in (
+                "collection_name", "collection_id", "collectionId",
+                "knowledge_id", "knowledgeId", "knowledge_base_id", "knowledgeBaseId",
+            ):
+                if value.get(key):
+                    add_candidate(value.get(key))
+
+            if value.get("collection_names"):
+                add_candidate(value.get("collection_names"))
+
+            if looks_like_knowledge and value.get("id"):
+                add_candidate(value.get("id"))
+
+            for key in ("collection", "knowledge", "file", "files", "data", "meta", "metadata"):
+                nested = value.get(key)
+                if nested is not None:
+                    add_candidate(nested)
+
+        for src in sources:
+            add_candidate(src)
+
+        return self._dedupe_keep_order(ids)
+
+    async def _run_kb_agent(self, query: str, token: str, ui_knowledge_ids: Optional[list[str]] = None, event_emitter=None) -> dict[str, Any]:
         await self._emit(event_emitter, "📚 KB Agent started", done=False)
         if not token:
             msg = "No OWUI token available; cannot query knowledge bases."
             await self._emit(event_emitter, f"⚠️ KB Agent: {msg}", done=False)
             return {"results": [{"source": "Open WebUI KB", "content": msg}], "notes": [msg]}
 
-        kb_ids = self._split_csv(self.valves.DEFAULT_KNOWLEDGE_IDS)
+        kb_ids: list[str] = []
+        ui_knowledge_ids = ui_knowledge_ids or []
+        if self.valves.PREFER_UI_SELECTED_KNOWLEDGE and ui_knowledge_ids:
+            kb_ids = self._dedupe_keep_order(ui_knowledge_ids)
+            await self._emit(
+                event_emitter,
+                "📚 KB Agent using UI-selected Knowledge: " + ", ".join(self._short_id(x) for x in kb_ids),
+                done=False,
+            )
+        elif self.valves.FALLBACK_TO_DEFAULT_KNOWLEDGE_IDS:
+            kb_ids = self._split_csv(self.valves.DEFAULT_KNOWLEDGE_IDS)
+            if kb_ids:
+                await self._emit(
+                    event_emitter,
+                    "📚 KB Agent using fallback DEFAULT_KNOWLEDGE_IDS: " + ", ".join(self._short_id(x) for x in kb_ids),
+                    done=False,
+                )
+
         if not kb_ids:
             await self._emit(event_emitter, "📚 KB Agent → listing visible knowledge bases", done=False)
             kb_ids = await self._list_visible_knowledge_ids(token)
             kb_ids = kb_ids[: max(0, self.valves.KB_MAX_AUTO_KB)]
 
         if not kb_ids:
-            msg = "No DEFAULT_KNOWLEDGE_IDS configured and no visible KB IDs could be auto-listed."
+            msg = "No UI-selected Knowledge, no DEFAULT_KNOWLEDGE_IDS fallback, and no visible KB IDs could be auto-listed."
             await self._emit(event_emitter, f"⚠️ KB Agent: {msg}", done=False)
             return {"results": [{"source": "Open WebUI KB", "content": msg}], "notes": [msg]}
 
@@ -652,7 +766,18 @@ class Pipe:
         raise ValueError(f"No JSON object found in: {text[:200]}")
 
     def _split_csv(self, value: str) -> list[str]:
-        return [x.strip() for x in (value or "").split(",") if x.strip() and x.strip() != "-"]
+        return self._dedupe_keep_order([x.strip() for x in (value or "").split(",") if x.strip() and x.strip() != "-"])
+
+    def _dedupe_keep_order(self, values: list[str]) -> list[str]:
+        seen = set()
+        out: list[str] = []
+        for value in values or []:
+            v = str(value or "").strip()
+            if not v or v == "-" or v in seen:
+                continue
+            seen.add(v)
+            out.append(v)
+        return out
 
     def _flatten_once(self, value: list[Any]) -> list[Any]:
         out: list[Any] = []
