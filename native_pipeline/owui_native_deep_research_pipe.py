@@ -1,13 +1,17 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.0.4-native-history-kb-first-progress-stream
+version: 0.0.5-native-history-kb-first-status-only
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Native Open WebUI Pipe Function version.
 
+New in v0.0.5:
+- Default UX is status-only progress: tool/agent progress is shown via __event_emitter__, not duplicated in the answer body.
+- Sends an optional invisible early keepalive token so OWUI starts the response stream without rendering a large progress block.
+- Keeps body progress available behind STREAM_PROGRESS_TO_ANSWER=True for debugging/demo mode.
+
 New in v0.0.4:
-- Immediately streams a compact progress block to avoid the OWUI single-dot wait while agents run.
-- Keeps UI status events, but also writes optional progress into the assistant response.
+- Added optional compact progress block before synthesis. Disabled by default in v0.0.5 to avoid duplicate UI/status content.
 
 Inherited from v0.0.3:
 - Supervisor can consider the chat history, not only the latest message.
@@ -87,12 +91,16 @@ class Pipe:
         )
         APPEND_SOURCES_MARKDOWN: bool = Field(default=True)
         STREAM_PROGRESS_TO_ANSWER: bool = Field(
-            default=True,
-            description="If true, the pipe yields a small progress block before/while agents run, so OWUI does not show only a waiting dot."
+            default=False,
+            description="If true, the pipe yields a progress block into the answer body. Default false because UI status events already show progress and duplicate otherwise."
         )
         PROGRESS_DETAILS_OPEN: bool = Field(
-            default=True,
+            default=False,
             description="If true, the streamed progress block starts expanded. Set false to make it collapsible by default."
+        )
+        SEND_EARLY_KEEPALIVE_TOKEN: bool = Field(
+            default=True,
+            description="When STREAM_PROGRESS_TO_ANSWER is false, yield an invisible zero-width token immediately so OWUI does not show only the waiting dot while agents run."
         )
 
         REQUEST_TIMEOUT_SECONDS: float = Field(default=120.0)
@@ -109,7 +117,7 @@ class Pipe:
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
         self._debug("initialized", {
-            "version": "0.0.4",
+            "version": "0.0.5",
             "LLM_BASE_URL": self.valves.LLM_BASE_URL,
             "OWUI_BASE_URL": self.valves.OWUI_BASE_URL,
             "GIS_BASE_URL": self.valves.GIS_BASE_URL,
@@ -163,6 +171,12 @@ class Pipe:
         if not query.strip():
             yield "Error: no user message found in request body."
             return
+
+        # Start the stream immediately without rendering duplicate progress text.
+        # UI status events carry the visible tool/agent progress.
+        if self.valves.SEND_EARLY_KEEPALIVE_TOKEN and not self.valves.STREAM_PROGRESS_TO_ANSWER:
+            yield "\u200b"
+            await asyncio.sleep(0)
 
         token = self._resolve_token(__user__)
         selected_knowledge_ids = self._extract_selected_knowledge_ids(body, __metadata__, __files__)
