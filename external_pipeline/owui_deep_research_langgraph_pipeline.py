@@ -1,7 +1,7 @@
 """
 title: OWUI Deep Research LangGraph Pipeline
 author: ChatGPT
-version: 0.1.2
+version: 0.1.3-debug
 license: MIT
 requirements: httpx>=0.27.0, pydantic>=2.0.0, langgraph>=0.2.0
 
@@ -20,6 +20,7 @@ import operator
 import os
 import re
 import time
+import traceback
 from typing import Any, Optional, TypedDict, Annotated
 
 import httpx
@@ -90,14 +91,47 @@ class Pipeline:
 
         REQUEST_TIMEOUT_SECONDS: float = Field(default=120.0)
         SHOW_DEBUG: bool = Field(default=False)
+        DEBUG_PRINTS: bool = Field(
+            default=True,
+            description="Print detailed pipeline debug logs to stdout. Disable after connectivity is fixed.",
+        )
+        DEBUG_PRINT_BODY: bool = Field(
+            default=False,
+            description="Print body/user keys and message counts, but never full tokens. Keep false unless needed.",
+        )
+        DEBUG_PRINT_RAW_RESPONSES: bool = Field(
+            default=True,
+            description="Print shortened raw HTTP responses for OWUI/GIS/LLM calls.",
+        )
 
     def __init__(self):
         self.name = "OWUI Deep Research LangGraph"
         self.valves = self.Valves()
         self._graph = None
+        self._debug("initialized", {
+            "LLM_BASE_URL": self.valves.LLM_BASE_URL,
+            "LLM_MODEL": self.valves.LLM_MODEL,
+            "OWUI_BASE_URL": self.valves.OWUI_BASE_URL,
+            "GIS_BASE_URL": self.valves.GIS_BASE_URL,
+            "DEFAULT_KNOWLEDGE_IDS": self.valves.DEFAULT_KNOWLEDGE_IDS,
+            "ENABLE_KB_AGENT": self.valves.ENABLE_KB_AGENT,
+            "ENABLE_WEB_AGENT": self.valves.ENABLE_WEB_AGENT,
+            "ENABLE_GIS_AGENT": self.valves.ENABLE_GIS_AGENT,
+            "OWUI_SERVICE_TOKEN": self._mask_token(self.valves.OWUI_SERVICE_TOKEN),
+        })
 
     async def on_startup(self):
         print(f"[pipeline] {self.name} started")
+        self._debug("startup valves", {
+            "LLM_BASE_URL": self.valves.LLM_BASE_URL,
+            "LLM_MODEL": self.valves.LLM_MODEL,
+            "OWUI_BASE_URL": self.valves.OWUI_BASE_URL,
+            "GIS_BASE_URL": self.valves.GIS_BASE_URL,
+            "WEB_SEARCH_ENDPOINT": self.valves.WEB_SEARCH_ENDPOINT,
+            "GIS_HEALTH_ENDPOINT": self.valves.GIS_HEALTH_ENDPOINT,
+            "DEFAULT_KNOWLEDGE_IDS": self.valves.DEFAULT_KNOWLEDGE_IDS,
+            "OWUI_SERVICE_TOKEN": self._mask_token(self.valves.OWUI_SERVICE_TOKEN),
+        })
 
     async def on_shutdown(self):
         print(f"[pipeline] {self.name} stopped")
@@ -116,6 +150,13 @@ class Pipeline:
         `async def pipe(...)`, some runner versions will log:
         "coroutine 'Pipeline.pipe' was never awaited".
         """
+        self._debug("pipe called", {
+            "body_type": type(body).__name__,
+            "has_user": bool(__user__),
+            "has_event_emitter": bool(__event_emitter__),
+            "args_len": len(args),
+            "kwargs_keys": list(kwargs.keys()),
+        })
         return self._run_async(self._pipe_async(body, __user__, __event_emitter__, *args, **kwargs))
 
     def _run_async(self, coro):
@@ -155,6 +196,15 @@ class Pipeline:
         body, __user__, __event_emitter__ = self._normalize_pipe_args(
             body, __user__, __event_emitter__, args, kwargs
         )
+        self._debug("normalized args", {
+            "body_keys": list(body.keys()) if isinstance(body, dict) else type(body).__name__,
+            "user_keys": list((__user__ or {}).keys()) if isinstance(__user__, dict) else type(__user__).__name__,
+            "has_event_emitter": bool(__event_emitter__),
+        } if self.valves.DEBUG_PRINT_BODY else {
+            "body_type": type(body).__name__,
+            "has_user": bool(__user__),
+            "has_event_emitter": bool(__event_emitter__),
+        })
 
         messages = body.get("messages", []) if isinstance(body, dict) else []
         query = self._latest_user_message(messages)
@@ -164,6 +214,12 @@ class Pipeline:
             return "Error: no user message found in request body."
 
         token = self._resolve_token(__user__)
+        self._debug("request context", {
+            "query_preview": query[:300],
+            "messages_count": len(messages),
+            "resolved_token": self._mask_token(token),
+            "token_source": "OWUI_SERVICE_TOKEN" if self.valves.OWUI_SERVICE_TOKEN else "__user__ token/api_key/access_token or empty",
+        })
         await self._emit(__event_emitter__, "🧭 Routing request across research agents...", done=False)
 
         state: ResearchState = {
@@ -189,6 +245,8 @@ class Pipeline:
             await self._emit(__event_emitter__, "✅ Research pipeline finished", done=True)
             return result.get("final_answer") or "No final answer was produced."
         except Exception as exc:
+            self._debug("PIPELINE FATAL ERROR", f"{type(exc).__name__}: {exc}")
+            traceback.print_exc()
             await self._emit(__event_emitter__, "❌ Research pipeline failed", done=True)
             return f"Pipeline error: {type(exc).__name__}: {exc}"
 
@@ -226,7 +284,9 @@ class Pipeline:
             ) from exc
 
         async def supervisor_node(state: ResearchState) -> dict[str, Any]:
+            self._debug("node:supervisor:start", {"query": state.get("query", "")[:300]})
             selected = await self._select_agents(state)
+            self._debug("node:supervisor:selected", selected)
             await self._emit(
                 state.get("_event_emitter"),
                 f"🧭 Selected agents: {', '.join(selected) if selected else 'synthesis only'}",
@@ -236,6 +296,7 @@ class Pipeline:
 
         def route_from_supervisor(state: ResearchState):
             selected = state.get("selected_agents") or []
+            self._debug("route_from_supervisor", {"selected_agents": selected})
             sends = []
             if "kb" in selected:
                 sends.append(Send("kb_node", state))
@@ -248,32 +309,51 @@ class Pipeline:
             return sends
 
         async def kb_node(state: ResearchState) -> dict[str, Any]:
+            self._debug("node:kb:start", {"token": self._mask_token(state.get("user_token", ""))})
             await self._emit(state.get("_event_emitter"), "📚 Searching Open WebUI knowledge bases...", done=False)
             try:
                 results = await self._kb_research(state["query"], state.get("user_token", ""))
+                self._debug("node:kb:done", {"results_count": len(results), "results_preview": self._short_json(results, 1200)})
                 return {"kb_results": results, "agent_notes": [f"KB agent returned {len(results)} item(s)."]}
             except Exception as exc:
+                self._debug("node:kb:error", f"{type(exc).__name__}: {exc}")
+                traceback.print_exc()
                 return {"errors": [f"KB agent error: {type(exc).__name__}: {exc}"]}
 
         async def web_node(state: ResearchState) -> dict[str, Any]:
+            self._debug("node:web:start", {"token": self._mask_token(state.get("user_token", ""))})
             await self._emit(state.get("_event_emitter"), "🌐 Running OWUI web search...", done=False)
             try:
                 results = await self._web_research(state["query"], state.get("user_token", ""))
+                self._debug("node:web:done", {"results_count": len(results), "results_preview": self._short_json(results, 1200)})
                 return {"web_results": results, "agent_notes": [f"Web agent returned {len(results)} item(s)."]}
             except Exception as exc:
+                self._debug("node:web:error", f"{type(exc).__name__}: {exc}")
+                traceback.print_exc()
                 return {"errors": [f"Web agent error: {type(exc).__name__}: {exc}"]}
 
         async def gis_node(state: ResearchState) -> dict[str, Any]:
+            self._debug("node:gis:start", {"GIS_BASE_URL": self.valves.GIS_BASE_URL, "endpoint": self.valves.GIS_HEALTH_ENDPOINT})
             await self._emit(state.get("_event_emitter"), "🗺️ Querying GIS REST API...", done=False)
             try:
                 results = await self._gis_research(state["query"])
+                self._debug("node:gis:done", {"results_count": len(results), "results_preview": self._short_json(results, 1200)})
                 return {"gis_results": results, "agent_notes": [f"GIS agent returned {len(results)} item(s)."]}
             except Exception as exc:
+                self._debug("node:gis:error", f"{type(exc).__name__}: {exc}")
+                traceback.print_exc()
                 return {"errors": [f"GIS agent error: {type(exc).__name__}: {exc}"]}
 
         async def synthesis_node(state: ResearchState) -> dict[str, Any]:
+            self._debug("node:synthesis:start", {
+                "kb_results": len(state.get("kb_results", [])),
+                "web_results": len(state.get("web_results", [])),
+                "gis_results": len(state.get("gis_results", [])),
+                "errors": state.get("errors", []),
+            })
             await self._emit(state.get("_event_emitter"), "🧩 Synthesizing final answer...", done=False)
             answer = await self._synthesize(state)
+            self._debug("node:synthesis:done", {"answer_preview": answer[:1200]})
             return {"final_answer": answer}
 
         graph = StateGraph(ResearchState)
@@ -301,8 +381,11 @@ class Pipeline:
         if self.valves.ENABLE_GIS_AGENT:
             enabled.append("gis")
 
+        self._debug("select_agents:enabled", enabled)
         if not self.valves.AUTO_ROUTE_WITH_LLM:
-            return self._heuristic_route(query, enabled)
+            selected = self._heuristic_route(query, enabled)
+            self._debug("select_agents:heuristic_only", selected)
+            return selected
 
         prompt = (
             "You are a router for a multi-agent research pipeline. "
@@ -322,11 +405,18 @@ class Pipeline:
                 max_tokens=256,
                 json_mode=True,
             )
+            self._debug("select_agents:llm_raw", raw[:1200])
             data = self._extract_json(raw)
             selected = [a for a in data.get("agents", []) if a in enabled]
-            return selected or self._heuristic_route(query, enabled)
-        except Exception:
-            return self._heuristic_route(query, enabled)
+            fallback = self._heuristic_route(query, enabled)
+            self._debug("select_agents:llm_parsed", {"parsed": data, "selected": selected, "fallback": fallback})
+            return selected or fallback
+        except Exception as exc:
+            self._debug("select_agents:llm_failed_fallback", f"{type(exc).__name__}: {exc}")
+            traceback.print_exc()
+            selected = self._heuristic_route(query, enabled)
+            self._debug("select_agents:fallback_selected", selected)
+            return selected
 
     def _heuristic_route(self, query: str, enabled: list[str]) -> list[str]:
         q = query.lower()
@@ -350,13 +440,18 @@ class Pipeline:
         return selected
 
     async def _kb_research(self, query: str, token: str) -> list[dict[str, Any]]:
+        self._debug("kb_research:start", {"query": query[:300], "token": self._mask_token(token)})
         if not token:
+            self._debug("kb_research:no_token", "No OWUI token available")
             return [{"source": "Open WebUI KB", "content": "No OWUI token available; cannot query knowledge bases."}]
 
         kb_ids = self._split_csv(self.valves.DEFAULT_KNOWLEDGE_IDS)
+        self._debug("kb_research:default_kb_ids", kb_ids)
         if not kb_ids:
             kb_ids = await self._list_visible_knowledge_ids(token)
+            self._debug("kb_research:visible_kb_ids", kb_ids)
             kb_ids = kb_ids[: max(0, self.valves.KB_MAX_AUTO_KB)]
+            self._debug("kb_research:limited_kb_ids", kb_ids)
 
         if not kb_ids:
             return [{"source": "Open WebUI KB", "content": "No knowledge bases configured or visible to the current user."}]
@@ -374,13 +469,16 @@ class Pipeline:
         return results[: self.valves.KB_TOP_K * max(1, len(kb_ids))]
 
     async def _list_visible_knowledge_ids(self, token: str) -> list[str]:
+        self._debug("list_visible_knowledge_ids:start", {"path": "/api/v1/knowledge"})
         data = await self._owui_request("GET", "/api/v1/knowledge", token=token)
+        self._debug("list_visible_knowledge_ids:raw", self._short_json(data, 3000))
         items = data.get("data", data) if isinstance(data, dict) else data
         ids = []
         if isinstance(items, list):
             for kb in items:
                 if isinstance(kb, dict) and kb.get("id"):
                     ids.append(str(kb["id"]))
+        self._debug("list_visible_knowledge_ids:ids", ids)
         return ids
 
     async def _search_knowledge_base(self, token: str, kb_id: str, query: str) -> list[dict[str, Any]]:
@@ -390,10 +488,14 @@ class Pipeline:
             ("/api/v1/retrieval/query/doc", {"collection_name": kb_id, "query": query, "k": self.valves.KB_TOP_K}),
         ]
         last_error = None
+        self._debug("search_knowledge_base:start", {"kb_id": kb_id, "query": query[:300]})
         for path, payload in payloads:
             try:
+                self._debug("search_knowledge_base:request", {"path": path, "payload": payload})
                 data = await self._owui_request("POST", path, token=token, json_body=payload)
+                self._debug("search_knowledge_base:raw_response", self._short_json(data, 3000))
                 chunks = self._normalize_retrieval_results(data)
+                self._debug("search_knowledge_base:chunks", {"path": path, "chunks_count": len(chunks)})
                 if chunks:
                     return [
                         {
@@ -405,6 +507,8 @@ class Pipeline:
                         for chunk in chunks
                     ]
             except Exception as exc:
+                self._debug("search_knowledge_base:request_failed", {"path": path, "error": f"{type(exc).__name__}: {exc}"})
+                traceback.print_exc()
                 last_error = exc
                 continue
         if last_error:
@@ -445,7 +549,9 @@ class Pipeline:
         return chunks
 
     async def _web_research(self, query: str, token: str) -> list[dict[str, Any]]:
+        self._debug("web_research:start", {"query": query[:300], "token": self._mask_token(token), "endpoint": self.valves.WEB_SEARCH_ENDPOINT})
         if not token:
+            self._debug("web_research:no_token", "No OWUI token available")
             return [{"source": "OWUI Web Search", "content": "No OWUI token available; cannot call OWUI web search."}]
 
         data = await self._owui_request(
@@ -454,7 +560,9 @@ class Pipeline:
             token=token,
             json_body={"queries": [query]},
         )
+        self._debug("web_research:raw_response", self._short_json(data, 3000))
         results = self._normalize_web_results(data)
+        self._debug("web_research:normalized", {"results_count": len(results), "preview": self._short_json(results, 1200)})
 
         if self.valves.INDEX_WEB_RESULTS:
             urls = [r.get("url") for r in results if r.get("url")]
@@ -509,7 +617,9 @@ class Pipeline:
         await asyncio.gather(*(index_one(u) for u in urls if u), return_exceptions=True)
 
     async def _gis_research(self, query: str) -> list[dict[str, Any]]:
+        self._debug("gis_research:start", {"query": query[:300], "base_url": self.valves.GIS_BASE_URL, "endpoint": self.valves.GIS_HEALTH_ENDPOINT})
         data = await self._gis_request("POST", self.valves.GIS_HEALTH_ENDPOINT, json_body={})
+        self._debug("gis_research:raw_response", self._short_json(data, 3000))
         prompt = (
             "You are a GIS research agent. Summarize whether the GIS API response is relevant "
             "to the user query. Keep it concise and mention what endpoint was called.\n\n"
@@ -594,10 +704,31 @@ class Pipeline:
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        async with httpx.AsyncClient(timeout=self.valves.REQUEST_TIMEOUT_SECONDS) as client:
-            resp = await client.post(f"{base}/chat/completions", headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        url = f"{base}/chat/completions"
+        safe_headers = dict(headers)
+        if "Authorization" in safe_headers:
+            safe_headers["Authorization"] = f"Bearer {self._mask_token(self.valves.LLM_API_KEY)}"
+        self._debug("llm_request", {
+            "url": url,
+            "model": self.valves.LLM_MODEL,
+            "json_mode": json_mode,
+            "temperature": payload.get("temperature"),
+            "max_tokens": payload.get("max_tokens"),
+            "headers": safe_headers,
+            "messages_preview": self._short_json(messages, 1200),
+        })
+        try:
+            async with httpx.AsyncClient(timeout=self.valves.REQUEST_TIMEOUT_SECONDS) as client:
+                resp = await client.post(url, headers=headers, json=payload)
+                self._debug("llm_response_status", {"status_code": resp.status_code, "url": url})
+                if self.valves.DEBUG_PRINT_RAW_RESPONSES:
+                    self._debug("llm_response_text", resp.text[:3000])
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as exc:
+            self._debug("llm_request_error", {"url": url, "error": f"{type(exc).__name__}: {exc}"})
+            traceback.print_exc()
+            raise
 
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
@@ -618,12 +749,35 @@ class Pipeline:
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        async with httpx.AsyncClient(timeout=self.valves.REQUEST_TIMEOUT_SECONDS) as client:
-            resp = await client.request(method.upper(), url, headers=headers, json=json_body)
-            resp.raise_for_status()
-            if resp.content:
-                return resp.json()
-            return {}
+        safe_headers = dict(headers)
+        if "Authorization" in safe_headers:
+            safe_headers["Authorization"] = f"Bearer {self._mask_token(token)}"
+        self._debug("owui_request", {
+            "method": method.upper(),
+            "url": url,
+            "headers": safe_headers,
+            "json": json_body,
+        })
+        try:
+            async with httpx.AsyncClient(timeout=self.valves.REQUEST_TIMEOUT_SECONDS) as client:
+                resp = await client.request(method.upper(), url, headers=headers, json=json_body)
+                self._debug("owui_response_status", {"status_code": resp.status_code, "url": url})
+                if self.valves.DEBUG_PRINT_RAW_RESPONSES:
+                    self._debug("owui_response_text", resp.text[:3000])
+                resp.raise_for_status()
+                if resp.content:
+                    return resp.json()
+                return {}
+        except Exception as exc:
+            self._debug("owui_request_error", {
+                "method": method.upper(),
+                "url": url,
+                "base": base,
+                "path": path,
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+            traceback.print_exc()
+            raise
 
     async def _gis_request(
         self,
@@ -633,12 +787,27 @@ class Pipeline:
     ) -> Any:
         base = self.valves.GIS_BASE_URL.rstrip("/")
         url = f"{base}{path if path.startswith('/') else '/' + path}"
-        async with httpx.AsyncClient(timeout=self.valves.REQUEST_TIMEOUT_SECONDS) as client:
-            resp = await client.request(method.upper(), url, json=json_body or {})
-            resp.raise_for_status()
-            if resp.content:
-                return resp.json()
-            return {}
+        self._debug("gis_request", {"method": method.upper(), "url": url, "json": json_body or {}})
+        try:
+            async with httpx.AsyncClient(timeout=self.valves.REQUEST_TIMEOUT_SECONDS) as client:
+                resp = await client.request(method.upper(), url, json=json_body or {})
+                self._debug("gis_response_status", {"status_code": resp.status_code, "url": url})
+                if self.valves.DEBUG_PRINT_RAW_RESPONSES:
+                    self._debug("gis_response_text", resp.text[:3000])
+                resp.raise_for_status()
+                if resp.content:
+                    return resp.json()
+                return {}
+        except Exception as exc:
+            self._debug("gis_request_error", {
+                "method": method.upper(),
+                "url": url,
+                "base": base,
+                "path": path,
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+            traceback.print_exc()
+            raise
 
     async def _emit(self, event_emitter, description: str, done: bool = False):
         if not event_emitter:
@@ -649,6 +818,28 @@ class Pipeline:
                 await maybe
         except Exception as exc:
             print(f"[pipeline] event emit failed: {exc}")
+
+    def _debug(self, label: str, data: Any = None):
+        if not getattr(self.valves, "DEBUG_PRINTS", True):
+            return
+        try:
+            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+            if data is None:
+                print(f"[pipeline-debug][{ts}] {label}", flush=True)
+            elif isinstance(data, str):
+                print(f"[pipeline-debug][{ts}] {label}: {data}", flush=True)
+            else:
+                print(f"[pipeline-debug][{ts}] {label}: {self._short_json(data, 8000)}", flush=True)
+        except Exception as exc:
+            print(f"[pipeline-debug] failed to print debug log for {label}: {exc}", flush=True)
+
+    def _mask_token(self, token: Optional[str]) -> str:
+        token = str(token or "")
+        if not token:
+            return "<empty>"
+        if len(token) <= 8:
+            return f"<present:{len(token)} chars>"
+        return f"{token[:4]}...{token[-4:]} ({len(token)} chars)"
 
     def _resolve_token(self, user: Optional[dict[str, Any]]) -> str:
         if self.valves.OWUI_SERVICE_TOKEN:
