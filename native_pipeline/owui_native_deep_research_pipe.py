@@ -1,11 +1,15 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.0.3-native-history-kb-first-streaming
+version: 0.0.4-native-history-kb-first-progress-stream
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Native Open WebUI Pipe Function version.
 
-New in v0.0.3:
+New in v0.0.4:
+- Immediately streams a compact progress block to avoid the OWUI single-dot wait while agents run.
+- Keeps UI status events, but also writes optional progress into the assistant response.
+
+Inherited from v0.0.3:
 - Supervisor can consider the chat history, not only the latest message.
 - KB-first policy: web search is deferred and called only if KB has no useful results,
   unless the user explicitly asks for web/internet search.
@@ -82,6 +86,14 @@ class Pipe:
             description="If true, synthesis asks LLM for JSON and renders it to markdown. Streaming final tokens is disabled in this mode.",
         )
         APPEND_SOURCES_MARKDOWN: bool = Field(default=True)
+        STREAM_PROGRESS_TO_ANSWER: bool = Field(
+            default=True,
+            description="If true, the pipe yields a small progress block before/while agents run, so OWUI does not show only a waiting dot."
+        )
+        PROGRESS_DETAILS_OPEN: bool = Field(
+            default=True,
+            description="If true, the streamed progress block starts expanded. Set false to make it collapsible by default."
+        )
 
         REQUEST_TIMEOUT_SECONDS: float = Field(default=120.0)
         SHOW_DEBUG_IN_ANSWER: bool = Field(default=False)
@@ -97,7 +109,7 @@ class Pipe:
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
         self._debug("initialized", {
-            "version": "0.0.3",
+            "version": "0.0.4",
             "LLM_BASE_URL": self.valves.LLM_BASE_URL,
             "OWUI_BASE_URL": self.valves.OWUI_BASE_URL,
             "GIS_BASE_URL": self.valves.GIS_BASE_URL,
@@ -157,11 +169,25 @@ class Pipe:
         if selected_knowledge_ids:
             self._debug("selected_knowledge_ids_from_ui", selected_knowledge_ids)
 
+        progress_open = False
+        if self.valves.STREAM_PROGRESS_TO_ANSWER:
+            progress_open = True
+            details_attr = " open" if self.valves.PROGRESS_DETAILS_OPEN else ""
+            yield f"<details{details_attr}>\n<summary>Agent progress</summary>\n\n"
+            yield "- 🧭 Deep Research Pipe started\n"
+            # Give OWUI a real first token immediately, before any slow network/tool calls.
+            await asyncio.sleep(0)
+
         await self._emit(__event_emitter__, "🧭 Deep Research Pipe started", done=False)
         await self._emit(__event_emitter__, "🧭 Supervisor is reading chat history and latest user message…", done=False)
+        if self.valves.STREAM_PROGRESS_TO_ANSWER:
+            yield "- 🧭 Supervisor is reading chat history and latest user message…\n"
 
         plan = await self._supervisor_plan(query, messages, chat_history, selected_knowledge_ids, __event_emitter__)
-        await self._emit(__event_emitter__, self._describe_plan(plan), done=False)
+        plan_description = self._describe_plan(plan)
+        await self._emit(__event_emitter__, plan_description, done=False)
+        if self.valves.STREAM_PROGRESS_TO_ANSWER:
+            yield f"- {plan_description}\n"
 
         kb_results: list[dict[str, Any]] = []
         web_results: list[dict[str, Any]] = []
@@ -171,6 +197,8 @@ class Pipe:
 
         if plan.get("answer_from_history"):
             await self._emit(__event_emitter__, "🧠 Supervisor: answer appears to be in chat history; skipping KB/Web/GIS", done=False)
+            if self.valves.STREAM_PROGRESS_TO_ANSWER:
+                yield "- 🧠 Supervisor: answer appears to be in chat history; skipping KB/Web/GIS\n"
         else:
             # KB is first-class by default. GIS can run in parallel only when explicitly needed.
             first_wave = []
@@ -178,11 +206,17 @@ class Pipe:
             if plan.get("run_kb"):
                 first_wave.append(self._run_kb_agent(query, token, selected_knowledge_ids, chat_history, __event_emitter__))
                 first_names.append("kb")
+                if self.valves.STREAM_PROGRESS_TO_ANSWER:
+                    yield "- 📚 KB Agent started\n"
             if plan.get("run_gis"):
                 first_wave.append(self._run_gis_agent(query, __event_emitter__))
                 first_names.append("gis")
+                if self.valves.STREAM_PROGRESS_TO_ANSWER:
+                    yield "- 🗺️ GIS Agent started\n"
 
             if first_wave:
+                if self.valves.STREAM_PROGRESS_TO_ANSWER:
+                    yield "- ⏳ Waiting for first-wave agents to finish…\n"
                 raw = await asyncio.gather(*first_wave, return_exceptions=True)
                 for name, result in zip(first_names, raw):
                     if isinstance(result, Exception):
@@ -197,19 +231,30 @@ class Pipe:
                         gis_results = result.get("results", [])
                         notes.extend(result.get("notes", []))
 
+            if self.valves.STREAM_PROGRESS_TO_ANSWER and first_wave:
+                yield f"- ✅ First-wave agents finished — KB:{len(kb_results)} GIS:{len(gis_results)} Errors:{len(errors)}\n"
+
             run_web = self._should_run_web_after_kb(query, plan, kb_results, errors)
             if run_web:
                 await self._emit(__event_emitter__, "🌐 Supervisor: KB result is insufficient or web was explicitly requested; running Web Agent", done=False)
+                if self.valves.STREAM_PROGRESS_TO_ANSWER:
+                    yield "- 🌐 Supervisor: KB insufficient or web explicitly requested; running Web Agent\n"
                 try:
                     web = await self._run_web_agent(query, token, __event_emitter__)
                     web_results = web.get("results", [])
                     notes.extend(web.get("notes", []))
+                    if self.valves.STREAM_PROGRESS_TO_ANSWER:
+                        yield f"- ✅ Web Agent finished — {len(web_results)} source(s)\n"
                 except Exception as exc:
                     err = f"WEB agent error: {type(exc).__name__}: {exc}"
                     errors.append(err)
                     await self._emit(__event_emitter__, f"⚠️ {err}", done=False)
+                    if self.valves.STREAM_PROGRESS_TO_ANSWER:
+                        yield f"- ⚠️ {err}\n"
             elif self.valves.ENABLE_WEB_AGENT:
                 await self._emit(__event_emitter__, "🌐 Supervisor: Web Agent skipped by KB-first policy", done=False)
+                if self.valves.STREAM_PROGRESS_TO_ANSWER:
+                    yield "- 🌐 Supervisor: Web Agent skipped by KB-first policy\n"
 
         await self._emit(
             __event_emitter__,
@@ -218,6 +263,10 @@ class Pipe:
         )
 
         sources = self._build_sources(kb_results, web_results, gis_results)
+        if self.valves.STREAM_PROGRESS_TO_ANSWER and progress_open:
+            yield f"- 🧩 Synthesis Agent started — History:{len(messages)} KB:{len(kb_results)} Web:{len(web_results)} GIS:{len(gis_results)}\n"
+            yield "\n</details>\n\n---\n\n"
+
         answer_accum = []
         async for chunk in self._synthesize_stream(
             query=query,
