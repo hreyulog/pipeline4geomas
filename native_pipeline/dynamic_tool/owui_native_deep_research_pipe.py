@@ -1,11 +1,16 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.1.3-text-toolcall-guard
+version: 0.1.4-query-planner-hyde
 license: MIT
 required_open_webui_version: 0.7.0
 requirements: pydantic>=2.0.0, httpx>=0.27.0
 
 Native Open WebUI Pipe that runs a pure native function-calling tool loop.
+
+v0.1.4 changes:
+- Adds a pipeline-side query planner/HYDE step before the native tool loop.
+- Shows explicit query arguments in UI status for knowledge/web/GIS search tools.
+- Auto-fills or rewrites generic/empty tool query arguments with the formulated standalone query.
 
 v0.1.3 changes:
 - Detects XML/textual <tool_call> blocks emitted during final-answer mode and executes them as real tool calls instead of leaking them to the user.
@@ -185,12 +190,32 @@ class Pipe:
         MIN_INFORMATIVE_TOOL_CHARS: int = Field(default=200, description="Tool result length threshold for considering a round informative.")
         REMOVE_PATHOLOGICAL_REPETITION: bool = Field(default=True, description="Cut off pathological repeated words/phrases in final output.")
 
+        ENABLE_QUERY_PLANNER: bool = Field(
+            default=True,
+            description="Before the tool loop, formulate a standalone research query and optional HyDE paragraph from chat history.",
+        )
+        QUERY_PLANNER_MAX_TOKENS: int = Field(default=768)
+        QUERY_PLAN_HISTORY_MESSAGES: int = Field(default=12)
+        SHOW_FORMULATED_QUERY_IN_STATUS: bool = Field(default=True)
+        SHOW_TOOL_QUERY_IN_STATUS: bool = Field(default=True)
+        TOOL_QUERY_STATUS_MAX_CHARS: int = Field(default=260)
+        REWRITE_EMPTY_TOOL_QUERIES: bool = Field(default=True)
+        REWRITE_GENERIC_TOOL_QUERIES: bool = Field(
+            default=True,
+            description="Replace generic tool queries like 'поищи в базе' with the formulated standalone query.",
+        )
+        USE_HYDE_IN_KNOWLEDGE_PROMPT: bool = Field(
+            default=True,
+            description="Include a HyDE-style hypothetical answer in the tool-loop prompt for semantic retrieval guidance.",
+        )
+
         SYSTEM_PROMPT: str = Field(
             default=(
                 "You are OWUI Native Deep Research, a tool-using research assistant inside Open WebUI.\n\n"
                 "You receive the full chat history and a dynamic set of available Open WebUI builtin tools.\n"
                 "Do not rely on chat-attached Knowledge/files or pre-injected RAG context. If internal/fund/knowledge-base data is needed, use the builtin knowledge tools directly.\n"
                 "Prefer knowledge tools such as list_knowledge_bases, query_knowledge_bases, search_knowledge_files, query_knowledge_files, view_knowledge_file. Use them autonomously and stop once enough evidence is gathered.\n"
+                "When calling search/query tools, always pass an explicit domain query. Do not call tools with vague instructions like 'search the database' or 'поищи в базе'. If a Search Plan is provided, use its standalone_query, focused_queries, or HyDE text as tool arguments.\n"
                 "For simple greetings, translations, rewrites, or general questions that do not require internal/external data, answer directly without calling tools.\n"
                 "Do not ask the user for confirmation before using tools.\n"
                 "Use only current tool results and chat context for source-grounded claims. Distinguish current tool results from prior chat context.\n"
@@ -249,7 +274,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.1.3", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "builtin_knowledge_only": self.valves.BUILTIN_KNOWLEDGE_TOOLS_ONLY})
+        self._debug("initialized", {"version": "0.1.4", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "builtin_knowledge_only": self.valves.BUILTIN_KNOWLEDGE_TOOLS_ONLY})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -364,6 +389,14 @@ class Pipe:
         if not tool_names:
             await self._emit(__event_emitter__, "ℹ️ No tools loaded; answering directly with the underlying model", done=False)
 
+        search_plan = await self._maybe_formulate_search_plan(
+            query=query,
+            messages=messages,
+            tool_names=tool_names,
+            event_emitter=__event_emitter__,
+        )
+        extra_params["__search_plan__"] = search_plan
+
         try:
             answer = await self._run_native_tool_loop(
                 request=__request__,
@@ -404,7 +437,7 @@ class Pipe:
         - stop after non-informative rounds;
         - synthesize a final answer without tools once enough evidence exists.
         """
-        current_messages = self._build_agent_messages(messages)
+        current_messages = self._build_agent_messages(messages, search_plan=extra_params.get("__search_plan__"))
         tools_param = self._build_openai_tools_param(tools_dict)
 
         wrapped = self._append_direct_tool_server_prompts({"messages": current_messages}, extra_params)
@@ -701,6 +734,276 @@ class Pipe:
             return ""
         return re.sub(r"<tool_call[^>]*>.*?</tool_call>", "", text, flags=re.DOTALL | re.IGNORECASE)
 
+    async def _maybe_formulate_search_plan(
+        self,
+        *,
+        query: str,
+        messages: list[dict[str, Any]],
+        tool_names: list[str],
+        event_emitter: Optional[Callable[[dict], Any]],
+    ) -> dict[str, Any]:
+        if not self.valves.ENABLE_QUERY_PLANNER:
+            return {}
+        if not tool_names:
+            return {}
+        if self._looks_like_simple_direct_question(query):
+            return {}
+
+        fallback = self._fallback_search_plan(query, messages)
+        try:
+            recent_history = self._compact_recent_history(messages, self.valves.QUERY_PLAN_HISTORY_MESSAGES, 12000)
+            planner_prompt = (
+                "You are a query planner for an Open WebUI native tool-using agent.\n"
+                "Your job is to convert the latest user request and chat history into explicit tool-search queries.\n"
+                "Return STRICT JSON only with this schema:\n"
+                "{\n"
+                "  \"standalone_query\": \"a complete domain-specific query, not a command like 'search in DB'\",\n"
+                "  \"focused_queries\": [\"2-5 focused search queries for knowledge-base retrieval\"],\n"
+                "  \"hyde\": \"a short hypothetical paragraph that would appear in a relevant document; include key entities and expected evidence terms\",\n"
+                "  \"reason\": \"brief reason for the formulation\"\n"
+                "}\n"
+                "Keep the language of the user. Do not invent final facts; the HyDE paragraph is only for retrieval guidance.\n"
+                "Available tools: " + ", ".join(tool_names[:30]) + "\n\n"
+                "Recent chat history:\n" + recent_history + "\n\n"
+                "Latest user request:\n" + query
+            )
+            response = await self._external_chat_completion(
+                messages=[
+                    {"role": "system", "content": "Return valid JSON only. Do not call tools."},
+                    {"role": "user", "content": planner_prompt},
+                ],
+                tools_param=None,
+                use_tools=False,
+                max_tokens=self.valves.QUERY_PLANNER_MAX_TOKENS,
+            )
+            msg = self._first_message_from_completion(response)
+            raw = (msg.get("content") or "").strip() if isinstance(msg, Mapping) else ""
+            parsed = self._extract_json_object(raw)
+            plan = self._normalize_search_plan(parsed, fallback)
+        except Exception as exc:
+            self._debug("query_planner:fallback", {"error": f"{type(exc).__name__}: {exc}"})
+            plan = fallback
+
+        if self.valves.SHOW_FORMULATED_QUERY_IN_STATUS and plan:
+            sq = plan.get("standalone_query") or ""
+            await self._emit(event_emitter, f"🔎 Formulated search query: {truncate_text(sq, 220)}", done=False)
+            if self.valves.USE_HYDE_IN_KNOWLEDGE_PROMPT and plan.get("hyde"):
+                await self._emit(event_emitter, f"🧪 HyDE retrieval hint: {truncate_text(plan.get('hyde'), 220)}", done=False)
+        self._debug("query_planner:plan", plan)
+        return plan
+
+    def _fallback_search_plan(self, query: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        standalone = self._infer_standalone_query(query, messages)
+        focused = [standalone]
+        # Add a few Russian geology-oriented expansions when relevant, without hardcoding routing.
+        qlow = standalone.lower()
+        if any(x in qlow for x in ["лекын", "талбей", "талб", "месторожд", "площад"]):
+            focused.extend([
+                "Лекын-Талбейская площадь геологическое строение литология структуры геохимические аномалии",
+                "Лекын-Тальбейское месторождение фланги критерии выделения перспективных участков",
+                "Лекын-Тальбейская площадь фондовые данные поисковые признаки критерии оруденение",
+            ])
+        deduped=[]
+        for item in focused:
+            item=(item or "").strip()
+            if item and item not in deduped:
+                deduped.append(item)
+        hyde = (
+            f"Релевантный фондовый геологический документ по запросу '{standalone}' может содержать описание объекта, "
+            "литологические и структурные критерии, геохимические аномалии, поисковые признаки, результаты съемок, "
+            "названия участков, разломов, рудных зон и рекомендации по дальнейшим работам."
+        )
+        return {"standalone_query": standalone, "focused_queries": deduped[:5], "hyde": hyde, "reason": "fallback heuristic"}
+
+    def _infer_standalone_query(self, query: str, messages: list[dict[str, Any]]) -> str:
+        q = (query or "").strip()
+        qlow = q.lower()
+        generic_patterns = [
+            r"^поищи(\s+.*)?$", r"^найди(\s+.*)?$", r"^проверь(\s+.*)?$",
+            r"^search(\s+.*)?$", r"^look\s+up(\s+.*)?$",
+        ]
+        is_generic = len(q) < 40 and any(re.search(p, qlow) for p in generic_patterns)
+        if not is_generic:
+            return q
+        # Use the most recent substantive user message before the current generic command.
+        for msg in reversed(messages[:-1] if messages else []):
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                prev = str(msg.get("content") or "").strip()
+                if prev and len(prev) > 40 and not any(re.search(p, prev.lower()) for p in generic_patterns):
+                    return prev
+        return q
+
+    def _normalize_search_plan(self, parsed: Any, fallback: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(parsed, dict):
+            return fallback
+        standalone = str(parsed.get("standalone_query") or fallback.get("standalone_query") or "").strip()
+        focused_raw = parsed.get("focused_queries") or parsed.get("queries") or []
+        focused: list[str] = []
+        if isinstance(focused_raw, str):
+            focused_raw = [focused_raw]
+        if isinstance(focused_raw, list):
+            for x in focused_raw:
+                sx = str(x or "").strip()
+                if sx and sx not in focused:
+                    focused.append(sx)
+        if standalone and standalone not in focused:
+            focused.insert(0, standalone)
+        if not focused:
+            focused = list(fallback.get("focused_queries") or [standalone])
+        hyde = str(parsed.get("hyde") or fallback.get("hyde") or "").strip()
+        reason = str(parsed.get("reason") or "").strip()
+        return {"standalone_query": standalone, "focused_queries": focused[:6], "hyde": hyde, "reason": reason}
+
+    def _extract_json_object(self, text: str) -> Any:
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("empty planner response")
+        t = text.strip()
+        if t.startswith("```"):
+            t = re.sub(r"^```(?:json)?\s*", "", t)
+            t = re.sub(r"\s*```$", "", t)
+        try:
+            return json.loads(t)
+        except Exception:
+            m = re.search(r"\{.*\}", t, flags=re.DOTALL)
+            if not m:
+                raise
+            return json.loads(m.group(0))
+
+    def _compact_recent_history(self, messages: list[dict[str, Any]], max_messages: int, max_chars: int) -> str:
+        selected = [m for m in (messages or []) if isinstance(m, dict) and m.get("role") in {"user", "assistant"}]
+        selected = selected[-max(1, max_messages):]
+        parts=[]
+        for m in selected:
+            content = m.get("content", "")
+            if isinstance(content, list):
+                content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text")
+            parts.append(f"{m.get('role')}: {truncate_text(str(content), 1200)}")
+        text="\n".join(parts)
+        return text[-max_chars:]
+
+    def _looks_like_simple_direct_question(self, query: str) -> bool:
+        q=(query or "").strip().lower()
+        if not q:
+            return True
+        simple = {"привет", "здравствуй", "здравствуйте", "спасибо", "ок", "hello", "hi"}
+        if q in simple:
+            return True
+        if len(q) < 60 and not any(w in q for w in ["поищи", "база", "знани", "фонд", "web", "интернет", "gis", "гис", "исслед", "анализ"]):
+            return True
+        return False
+
+    def _format_search_plan_for_prompt(self, plan: dict[str, Any]) -> str:
+        if not isinstance(plan, dict) or not plan:
+            return ""
+        lines = [
+            "<search_plan>",
+            "Use this pipeline-formulated search plan when deciding tool calls.",
+            f"standalone_query: {plan.get('standalone_query', '')}",
+        ]
+        focused = plan.get("focused_queries") or []
+        if focused:
+            lines.append("focused_queries:")
+            for i, q in enumerate(focused, 1):
+                lines.append(f"  {i}. {q}")
+        if self.valves.USE_HYDE_IN_KNOWLEDGE_PROMPT and plan.get("hyde"):
+            lines.append("hyde_for_semantic_retrieval:")
+            lines.append(str(plan.get("hyde")))
+        lines.append("Instruction: for search_*/query_* tools, pass an explicit query argument based on standalone_query/focused_queries/HyDE. Never use vague commands as query arguments.")
+        lines.append("</search_plan>")
+        return "\n".join(lines)
+
+    def _preferred_planned_query_for_tool(self, tool_name: str, extra_params: dict[str, Any]) -> str:
+        plan = (extra_params or {}).get("__search_plan__") or {}
+        if not isinstance(plan, dict):
+            return ""
+        focused = plan.get("focused_queries") or []
+        if isinstance(focused, list) and focused:
+            # For knowledge semantic retrieval, HyDE can be more useful after the direct query.
+            if self.valves.USE_HYDE_IN_KNOWLEDGE_PROMPT and "knowledge" in tool_name and plan.get("hyde"):
+                return str(focused[0]) + "\n\nHYDE: " + str(plan.get("hyde"))
+            return str(focused[0])
+        return str(plan.get("standalone_query") or "")
+
+    def _enrich_tool_args_with_search_plan(self, tool_name: str, args: dict[str, Any], tool: dict[str, Any], extra_params: dict[str, Any]) -> dict[str, Any]:
+        args = dict(args or {})
+        if not (self.valves.REWRITE_EMPTY_TOOL_QUERIES or self.valves.REWRITE_GENERIC_TOOL_QUERIES):
+            return args
+        spec = tool.get("spec") or {}
+        props = ((spec.get("parameters") or {}).get("properties") or {}) if isinstance(spec, dict) else {}
+        preferred = self._preferred_planned_query_for_tool(tool_name, extra_params).strip()
+        if not preferred:
+            return args
+        candidate_keys = ["query", "queries", "q", "search_query", "text", "prompt"]
+        for key in candidate_keys:
+            if props and key not in props and key not in args:
+                continue
+            if key in {"queries"}:
+                current = args.get(key)
+                current_text = " ".join(map(str, current)) if isinstance(current, list) else str(current or "")
+                should_rewrite = (not current_text.strip() and self.valves.REWRITE_EMPTY_TOOL_QUERIES) or (self._is_generic_tool_query(current_text) and self.valves.REWRITE_GENERIC_TOOL_QUERIES)
+                if should_rewrite:
+                    args[key] = [preferred]
+                return args
+            current = str(args.get(key) or "")
+            should_rewrite = (not current.strip() and self.valves.REWRITE_EMPTY_TOOL_QUERIES) or (self._is_generic_tool_query(current) and self.valves.REWRITE_GENERIC_TOOL_QUERIES)
+            if should_rewrite:
+                args[key] = preferred
+            if key in args:
+                return args
+        # If no common query key exists but spec accepts query, add it.
+        if (not props or "query" in props) and "query" not in args:
+            args["query"] = preferred
+        return args
+
+    def _is_generic_tool_query(self, value: str) -> bool:
+        text = (value or "").strip().lower()
+        if not text:
+            return True
+        if len(text) < 18 and any(w in text for w in ["поищи", "найди", "база", "web", "интернет", "gis", "search"]):
+            return True
+        generic_exact = {
+            "поищи в базе", "поищи в базе знаний", "поищи в фондовых данных", "поищи в интернете", "поищи на gis",
+            "search knowledge", "search web", "search database", "find in knowledge base",
+        }
+        return text in generic_exact
+
+    def _format_running_tool_status(self, tool_name: str, args: dict[str, Any]) -> str:
+        if not self.valves.SHOW_TOOL_QUERY_IN_STATUS:
+            return f"🛠️ Running tool: {tool_name}"
+        query = self._extract_query_preview_from_args(args)
+        if query:
+            return f"🛠️ Running tool: {tool_name} — query: {truncate_text(query, self.valves.TOOL_QUERY_STATUS_MAX_CHARS)}"
+        arg_preview = self._compact_args_preview(args)
+        if arg_preview:
+            return f"🛠️ Running tool: {tool_name} — args: {arg_preview}"
+        return f"🛠️ Running tool: {tool_name}"
+
+    def _extract_query_preview_from_args(self, args: dict[str, Any]) -> str:
+        for key in ["query", "queries", "q", "search_query", "text", "prompt"]:
+            if key not in (args or {}):
+                continue
+            val = args.get(key)
+            if isinstance(val, list):
+                return "; ".join(str(x) for x in val[:3] if x)
+            if isinstance(val, dict):
+                return json.dumps(val, ensure_ascii=False)[: self.valves.TOOL_QUERY_STATUS_MAX_CHARS]
+            return str(val or "").strip()
+        return ""
+
+    def _compact_args_preview(self, args: dict[str, Any]) -> str:
+        if not args:
+            return ""
+        safe = {}
+        for k, v in args.items():
+            if any(secret in k.lower() for secret in ["token", "key", "password", "secret"]):
+                safe[k] = "<redacted>"
+            else:
+                safe[k] = v
+        try:
+            return truncate_text(json.dumps(safe, ensure_ascii=False), self.valves.TOOL_QUERY_STATUS_MAX_CHARS)
+        except Exception:
+            return truncate_text(str(safe), self.valves.TOOL_QUERY_STATUS_MAX_CHARS)
+
     async def _external_chat_completion(
         self,
         *,
@@ -757,9 +1060,11 @@ class Pipe:
             return message
         return {}
 
-    def _build_agent_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _build_agent_messages(self, messages: list[dict[str, Any]], search_plan: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
         cleaned: list[dict[str, Any]] = []
         system_parts: list[str] = [self.valves.SYSTEM_PROMPT.strip()]
+        if isinstance(search_plan, dict) and search_plan:
+            system_parts.append(self._format_search_plan_for_prompt(search_plan))
         for msg in messages:
             if not isinstance(msg, dict):
                 continue
@@ -927,14 +1232,16 @@ class Pipe:
         if not tool:
             return {"tool_call_id": tool_call_id, "content": f"Tool '{tool_name}' not found"}
 
-        await self._emit(event_emitter, f"🛠️ Running tool: {tool_name}", done=False)
-        self._debug("tool:call", {"name": tool_name, "args": args})
-
         try:
             spec = tool.get("spec") or {}
             props = ((spec.get("parameters") or {}).get("properties") or {}) if isinstance(spec, dict) else {}
             if props:
                 args = {k: v for k, v in args.items() if k in props}
+            args = self._enrich_tool_args_with_search_plan(tool_name, args, tool, extra_params)
+
+            await self._emit(event_emitter, self._format_running_tool_status(tool_name, args), done=False)
+            self._debug("tool:call", {"name": tool_name, "args": args})
+
 
             if tool.get("direct"):
                 event_call = extra_params.get("__event_call__")
