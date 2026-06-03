@@ -13,13 +13,12 @@ Some Open WebUI Pipelines runners call `pipe()` synchronously. Therefore the
 public `pipe()` method in this file is intentionally `def pipe(...)`, not
 `async def pipe(...)`. It runs the async graph internally.
 
-v0.1.7 changes:
+v0.1.8 changes:
 - Defaults OWUI_BASE_URL to http://87.228.65.110:8503.
 - Defaults DEFAULT_KNOWLEDGE_IDS to 2a0b4bcd-aa58-452e-a01d-e90cd16a3229.
-- External Event API token is optional; the code automatically reuses OWUI_SERVICE_TOKEN
-  or the current user token when available.
-- Merges top-level kwargs such as messages/metadata/headers into body before event-context
-  detection, improving automatic chat_id/message_id discovery when OWUI forwards them.
+- Hides manual External Event token/chat_id/message_id Valves so Open WebUI no longer marks them required.
+- External Event API token is automatically resolved from OWUI_SERVICE_TOKEN/current user token/env.
+- chat_id/message_id are auto-detected from request body/metadata/headers when OWUI forwards them.
 """
 
 import asyncio
@@ -131,22 +130,12 @@ class Pipeline:
             default=True,
             description="When __event_emitter__ is unavailable, try to POST status events back to Open WebUI via /api/v1/chats/{chat_id}/messages/{message_id}/event.",
         )
-        EXTERNAL_EVENT_API_TOKEN: str = Field(
-            default=os.getenv("OWUI_EVENT_API_TOKEN", ""),
-            description="Optional token for Open WebUI event API. Leave empty: the code automatically reuses OWUI_SERVICE_TOKEN or the current user token.",
-        )
-        EXTERNAL_EVENT_CHAT_ID: str = Field(
-            default=os.getenv("OWUI_EVENT_CHAT_ID", ""),
-            description="Optional debug/manual override for chat_id. Normally extracted from request metadata/headers.",
-        )
-        EXTERNAL_EVENT_MESSAGE_ID: str = Field(
-            default=os.getenv("OWUI_EVENT_MESSAGE_ID", ""),
-            description="Optional debug/manual override for message_id. Normally extracted from request metadata/headers.",
-        )
-        EXTERNAL_EVENT_PATH_TEMPLATE: str = Field(
-            default="/api/v1/chats/{chat_id}/messages/{message_id}/event",
-            description="Open WebUI event API path template.",
-        )
+        # Manual External Event fields are intentionally NOT exposed as Valves.
+        # Open WebUI sometimes renders string Valves as required inputs, which is
+        # confusing because these values are normally auto-detected. Advanced
+        # overrides can still be supplied through environment variables:
+        #   OWUI_EVENT_API_TOKEN, OWUI_EVENT_CHAT_ID, OWUI_EVENT_MESSAGE_ID,
+        #   OWUI_EVENT_PATH_TEMPLATE.
         DEBUG_EVENT_CONTEXT: bool = Field(
             default=True,
             description="Print detected chat_id/message_id candidates for external event API debugging.",
@@ -969,7 +958,7 @@ class Pipeline:
         chat_id = ctx.get("chat_id")
         message_id = ctx.get("message_id")
         token = (
-            self.valves.EXTERNAL_EVENT_API_TOKEN
+            os.getenv("OWUI_EVENT_API_TOKEN", "")
             or self.valves.OWUI_SERVICE_TOKEN
             or self._resolve_token(user)
         )
@@ -981,8 +970,8 @@ class Pipeline:
                 "chat_id_source": ctx.get("chat_id_source", "<missing>"),
                 "message_id_source": ctx.get("message_id_source", "<missing>"),
                 "token": self._mask_token(token),
-                "manual_chat_id_set": bool(self.valves.EXTERNAL_EVENT_CHAT_ID),
-                "manual_message_id_set": bool(self.valves.EXTERNAL_EVENT_MESSAGE_ID),
+                "manual_chat_id_set": bool(os.getenv("OWUI_EVENT_CHAT_ID", "")),
+                "manual_message_id_set": bool(os.getenv("OWUI_EVENT_MESSAGE_ID", "")),
                 "body_keys": list(body.keys()) if isinstance(body, dict) else type(body).__name__,
                 "kwargs_keys": list(kwargs.keys()),
             })
@@ -998,7 +987,8 @@ class Pipeline:
             return None
 
         base = self.valves.OWUI_BASE_URL.rstrip("/")
-        path = self.valves.EXTERNAL_EVENT_PATH_TEMPLATE.format(chat_id=chat_id, message_id=message_id)
+        path_template = os.getenv("OWUI_EVENT_PATH_TEMPLATE", "/api/v1/chats/{chat_id}/messages/{message_id}/event")
+        path = path_template.format(chat_id=chat_id, message_id=message_id)
         url = f"{base}{path if path.startswith('/') else '/' + path}"
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
 
@@ -1027,14 +1017,16 @@ class Pipeline:
     def _extract_external_event_context(self, body: Any, user: Optional[dict[str, Any]], kwargs: dict[str, Any]) -> dict[str, str]:
         ctx: dict[str, str] = {}
 
-        # Manual overrides are useful for proving the event API path works, but
-        # message_id is turn-specific, so this is not a production mechanism.
-        if self.valves.EXTERNAL_EVENT_CHAT_ID:
-            ctx["chat_id"] = self.valves.EXTERNAL_EVENT_CHAT_ID
-            ctx["chat_id_source"] = "Valves.EXTERNAL_EVENT_CHAT_ID"
-        if self.valves.EXTERNAL_EVENT_MESSAGE_ID:
-            ctx["message_id"] = self.valves.EXTERNAL_EVENT_MESSAGE_ID
-            ctx["message_id_source"] = "Valves.EXTERNAL_EVENT_MESSAGE_ID"
+        # Manual overrides are hidden from Valves and only available via env vars.
+        # message_id is turn-specific, so these are for debugging only.
+        env_chat_id = os.getenv("OWUI_EVENT_CHAT_ID", "")
+        env_message_id = os.getenv("OWUI_EVENT_MESSAGE_ID", "")
+        if env_chat_id:
+            ctx["chat_id"] = env_chat_id
+            ctx["chat_id_source"] = "env.OWUI_EVENT_CHAT_ID"
+        if env_message_id:
+            ctx["message_id"] = env_message_id
+            ctx["message_id_source"] = "env.OWUI_EVENT_MESSAGE_ID"
 
         if ctx.get("chat_id") and ctx.get("message_id"):
             return ctx
