@@ -1,9 +1,15 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.0.5-native-history-kb-first-status-only
+version: 0.0.6-native-followup-routing
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Native Open WebUI Pipe Function version.
+
+New in v0.0.6:
+- Adds standalone query rewriting for short follow-ups like "Поищи на интернете" / "Поищи на GIS".
+- Adds strict explicit tool routing: KB-only, Web-only, or GIS-only requests no longer trigger other tools accidentally.
+- Separates chat history from current tool evidence in synthesis, so old answers are not cited as fresh results.
+- Filters obviously irrelevant web results against the rewritten research query.
 
 New in v0.0.5:
 - Default UX is status-only progress: tool/agent progress is shown via __event_emitter__, not duplicated in the answer body.
@@ -73,6 +79,18 @@ class Pipe:
             description="Optional LLM supervisor. Disabled by default for stability with Qwen reasoning mode.",
         )
         HISTORY_CAN_SATISFY_QUESTION: bool = Field(default=True)
+        USE_STANDALONE_QUERY_REWRITER: bool = Field(
+            default=True,
+            description="Rewrite short follow-up tool commands using chat history before sending to KB/Web/GIS.",
+        )
+        STRICT_EXPLICIT_TOOL_ROUTING: bool = Field(
+            default=True,
+            description="If the latest message explicitly asks for KB/Web/GIS only, do not call unrelated tools.",
+        )
+        FILTER_IRRELEVANT_WEB_RESULTS: bool = Field(
+            default=True,
+            description="Drop web results that do not match the rewritten research query/domain keywords.",
+        )
         KB_FIRST_POLICY: bool = Field(default=True)
         WEB_ONLY_IF_KB_EMPTY: bool = Field(default=True)
         ENABLE_MULTI_FACT_KB_QUERIES: bool = Field(default=True)
@@ -117,7 +135,7 @@ class Pipe:
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
         self._debug("initialized", {
-            "version": "0.0.5",
+            "version": "0.0.6",
             "LLM_BASE_URL": self.valves.LLM_BASE_URL,
             "OWUI_BASE_URL": self.valves.OWUI_BASE_URL,
             "GIS_BASE_URL": self.valves.GIS_BASE_URL,
@@ -203,6 +221,12 @@ class Pipe:
         if self.valves.STREAM_PROGRESS_TO_ANSWER:
             yield f"- {plan_description}\n"
 
+        work_query = str(plan.get("standalone_query") or query).strip() or query
+        if work_query != query:
+            await self._emit(__event_emitter__, f"🧭 Rewritten research query: {self._preview(work_query, 160)}", done=False)
+            if self.valves.STREAM_PROGRESS_TO_ANSWER:
+                yield f"- 🧭 Rewritten research query: {self._preview(work_query, 160)}\n"
+
         kb_results: list[dict[str, Any]] = []
         web_results: list[dict[str, Any]] = []
         gis_results: list[dict[str, Any]] = []
@@ -218,12 +242,12 @@ class Pipe:
             first_wave = []
             first_names = []
             if plan.get("run_kb"):
-                first_wave.append(self._run_kb_agent(query, token, selected_knowledge_ids, chat_history, __event_emitter__))
+                first_wave.append(self._run_kb_agent(work_query, token, selected_knowledge_ids, chat_history, __event_emitter__))
                 first_names.append("kb")
                 if self.valves.STREAM_PROGRESS_TO_ANSWER:
                     yield "- 📚 KB Agent started\n"
             if plan.get("run_gis"):
-                first_wave.append(self._run_gis_agent(query, __event_emitter__))
+                first_wave.append(self._run_gis_agent(work_query, __event_emitter__))
                 first_names.append("gis")
                 if self.valves.STREAM_PROGRESS_TO_ANSWER:
                     yield "- 🗺️ GIS Agent started\n"
@@ -248,13 +272,13 @@ class Pipe:
             if self.valves.STREAM_PROGRESS_TO_ANSWER and first_wave:
                 yield f"- ✅ First-wave agents finished — KB:{len(kb_results)} GIS:{len(gis_results)} Errors:{len(errors)}\n"
 
-            run_web = self._should_run_web_after_kb(query, plan, kb_results, errors)
+            run_web = self._should_run_web_after_kb(work_query, plan, kb_results, errors)
             if run_web:
                 await self._emit(__event_emitter__, "🌐 Supervisor: KB result is insufficient or web was explicitly requested; running Web Agent", done=False)
                 if self.valves.STREAM_PROGRESS_TO_ANSWER:
                     yield "- 🌐 Supervisor: KB insufficient or web explicitly requested; running Web Agent\n"
                 try:
-                    web = await self._run_web_agent(query, token, __event_emitter__)
+                    web = await self._run_web_agent(work_query, token, __event_emitter__)
                     web_results = web.get("results", [])
                     notes.extend(web.get("notes", []))
                     if self.valves.STREAM_PROGRESS_TO_ANSWER:
@@ -315,7 +339,7 @@ class Pipe:
     ) -> dict[str, Any]:
         if self.valves.AUTO_ROUTE_WITH_LLM:
             try:
-                plan = await self._llm_supervisor_plan(query, chat_history, selected_knowledge_ids)
+                plan = await self._llm_supervisor_plan(query, messages, chat_history, selected_knowledge_ids)
                 if isinstance(plan, dict):
                     self._debug("supervisor_plan:llm", plan)
                     return self._normalize_plan(plan)
@@ -326,7 +350,7 @@ class Pipe:
         self._debug("supervisor_plan:heuristic", plan)
         return plan
 
-    async def _llm_supervisor_plan(self, query: str, chat_history: str, selected_knowledge_ids: list[str]) -> dict[str, Any]:
+    async def _llm_supervisor_plan(self, query: str, messages: list[dict[str, Any]], chat_history: str, selected_knowledge_ids: list[str]) -> dict[str, Any]:
         prompt = (
             "You are the supervisor for a multi-agent research pipe. You may use the full chat history. "
             "Decide which tools are necessary. Return JSON only.\n"
@@ -337,6 +361,7 @@ class Pipe:
             "- If the answer is already in chat history, set answer_from_history=true and do not call tools.\n"
             "JSON schema: {\"answer_from_history\": bool, \"run_kb\": bool, \"run_web_initial\": bool, \"run_gis\": bool, \"reason\": string}\n\n"
             f"Selected UI knowledge ids: {selected_knowledge_ids}\n"
+            f"Heuristic standalone query candidate: {self._build_standalone_query(query, messages)}\n"
             f"Chat history:\n{chat_history}\n\nLatest user message:\n{query}"
         )
         raw = await self._chat_completion(
@@ -349,52 +374,96 @@ class Pipe:
 
     def _normalize_plan(self, plan: dict[str, Any]) -> dict[str, Any]:
         return {
+            "standalone_query": str(plan.get("standalone_query") or "").strip(),
             "answer_from_history": bool(plan.get("answer_from_history", False)),
             "run_kb": bool(plan.get("run_kb", True)) and self.valves.ENABLE_KB_AGENT,
             "run_web_initial": bool(plan.get("run_web_initial", False)) and self.valves.ENABLE_WEB_AGENT,
             "run_gis": bool(plan.get("run_gis", False)) and self.valves.ENABLE_GIS_AGENT,
             "explicit_kb_only": bool(plan.get("explicit_kb_only", False)),
-            "explicit_web": bool(plan.get("explicit_web", False)),
+            "explicit_web_only": bool(plan.get("explicit_web_only", False)),
+            "explicit_gis_only": bool(plan.get("explicit_gis_only", False)),
+            "explicit_web": bool(plan.get("explicit_web", False) or plan.get("explicit_web_only", False)),
+            "web_fallback_allowed": bool(plan.get("web_fallback_allowed", True)),
             "reason": str(plan.get("reason", ""))[:1000],
         }
 
     def _heuristic_supervisor_plan(self, query: str, messages: list[dict[str, Any]], chat_history: str) -> dict[str, Any]:
-        q = query.lower()
-        explicit_kb = any(x in q for x in [
-            "базе знаний", "база знаний", "knowledge base", "kb", "фондовых данных", "фондовые данные",
-            "фонд", "в базе", "поищи в базе", "поищи в фонд",
-        ])
-        explicit_web = any(x in q for x in ["web", "internet", "интернет", "веб", "гугл", "google", "внешн", "поищи в сети"])
-        explicit_gis = any(x in q for x in [
-            "gis", "гис", "arcgis", "карта", "карты", "слой", "слои", "координат", "пространствен",
-            "полигон", "растр", "шейп", "shapefile", "layer", "layers", "map",
-        ])
+        modes = self._detect_explicit_tool_modes(query)
+        explicit_kb = modes["kb"]
+        explicit_web = modes["web"]
+        explicit_gis = modes["gis"]
+        standalone_query = self._build_standalone_query(query, messages) if self.valves.USE_STANDALONE_QUERY_REWRITER else self._strip_all_tool_instructions(query)
+
         history_only = False
         if self.valves.HISTORY_CAN_SATISFY_QUESTION and not (explicit_kb or explicit_web or explicit_gis):
             history_only = self._looks_like_history_followup(query)
 
+        explicit_kb_only = explicit_kb and not explicit_web and not explicit_gis
+        explicit_web_only = explicit_web and not explicit_kb and not explicit_gis
+        explicit_gis_only = explicit_gis and not explicit_kb and not explicit_web
+
+        if self.valves.STRICT_EXPLICIT_TOOL_ROUTING:
+            if explicit_kb_only:
+                return {
+                    "standalone_query": standalone_query,
+                    "answer_from_history": False,
+                    "run_kb": self.valves.ENABLE_KB_AGENT,
+                    "run_web_initial": False,
+                    "run_gis": False,
+                    "explicit_kb_only": True,
+                    "explicit_web_only": False,
+                    "explicit_gis_only": False,
+                    "explicit_web": False,
+                    "web_fallback_allowed": False,
+                    "reason": "explicit KB/fund-data request; no Web/GIS",
+                }
+            if explicit_web_only:
+                return {
+                    "standalone_query": standalone_query,
+                    "answer_from_history": False,
+                    "run_kb": False,
+                    "run_web_initial": self.valves.ENABLE_WEB_AGENT,
+                    "run_gis": False,
+                    "explicit_kb_only": False,
+                    "explicit_web_only": True,
+                    "explicit_gis_only": False,
+                    "explicit_web": True,
+                    "web_fallback_allowed": False,
+                    "reason": "explicit Web/internet request; using rewritten topic from chat history",
+                }
+            if explicit_gis_only:
+                return {
+                    "standalone_query": standalone_query,
+                    "answer_from_history": False,
+                    "run_kb": False,
+                    "run_web_initial": False,
+                    "run_gis": self.valves.ENABLE_GIS_AGENT,
+                    "explicit_kb_only": False,
+                    "explicit_web_only": False,
+                    "explicit_gis_only": True,
+                    "explicit_web": False,
+                    "web_fallback_allowed": False,
+                    "reason": "explicit GIS request; no KB/Web fallback",
+                }
+
         run_kb = self.valves.ENABLE_KB_AGENT and not history_only
         run_gis = self.valves.ENABLE_GIS_AGENT and explicit_gis and not history_only
-        # Web is not called initially under KB-first policy unless explicitly requested and not KB-only.
         run_web_initial = self.valves.ENABLE_WEB_AGENT and explicit_web and not explicit_kb and not history_only
 
-        # User explicitly asked for fund/KB data: do not call web or GIS unless explicitly requested separately.
-        explicit_kb_only = explicit_kb and not explicit_web and not explicit_gis
-        if explicit_kb_only:
-            run_web_initial = False
-            run_gis = False
-            run_kb = self.valves.ENABLE_KB_AGENT
-
         return {
+            "standalone_query": standalone_query,
             "answer_from_history": history_only,
             "run_kb": run_kb,
             "run_web_initial": run_web_initial,
             "run_gis": run_gis,
             "explicit_kb_only": explicit_kb_only,
+            "explicit_web_only": explicit_web_only,
+            "explicit_gis_only": explicit_gis_only,
             "explicit_web": explicit_web,
+            "web_fallback_allowed": not (explicit_kb_only or explicit_web_only or explicit_gis_only),
             "reason": (
                 "history follow-up" if history_only else
-                "explicit KB/fund-data request" if explicit_kb_only else
+                "explicit mixed tool request" if (explicit_kb or explicit_web or explicit_gis) else
                 "KB-first routing; web deferred until KB insufficiency"
             ),
         }
@@ -410,6 +479,60 @@ class Pipe:
         if len(q) < 80 and any(m in q for m in markers):
             return True
         return False
+
+    def _detect_explicit_tool_modes(self, query: str) -> dict[str, bool]:
+        q = query.lower()
+        explicit_kb = any(x in q for x in [
+            "базе знаний", "база знаний", "knowledge base", "kb", "фондовых данных", "фондовые данные",
+            "фонд", "в базе", "поищи в базе", "поищи в фонд", "фондов",
+        ])
+        explicit_web = any(x in q for x in [
+            "web", "internet", "интернет", "интернете", "веб", "гугл", "google", "внешн", "поищи в сети", "в сети",
+        ])
+        explicit_gis = any(x in q for x in [
+            "gis", "гис", "arcgis", "карта", "карты", "слой", "слои", "координат", "пространствен",
+            "полигон", "растр", "шейп", "shapefile", "layer", "layers", "map",
+        ])
+        return {"kb": explicit_kb, "web": explicit_web, "gis": explicit_gis}
+
+    def _build_standalone_query(self, query: str, messages: list[dict[str, Any]]) -> str:
+        """Rewrite short follow-up tool commands into a full search query using chat history."""
+        stripped = self._strip_all_tool_instructions(query)
+        previous = self._previous_substantive_user_message(messages)
+        modes = self._detect_explicit_tool_modes(query)
+        has_explicit_tool = modes["kb"] or modes["web"] or modes["gis"]
+
+        # "Поищи на интернете" / "Поищи на GIS" should reuse the previous topic, not be searched literally.
+        if has_explicit_tool and (len(stripped) < 20 or self._is_generic_tool_command(stripped)) and previous:
+            return previous
+
+        # Pronoun-style follow-up should also inherit the previous topic.
+        if previous and len(stripped) < 80 and any(x in stripped.lower() for x in ["по этому", "по нему", "там", "этот", "это", "эти", "данные"]):
+            return f"{previous} {stripped}".strip()
+
+        return stripped or query
+
+    def _previous_substantive_user_message(self, messages: list[dict[str, Any]]) -> str:
+        user_messages = [str(m.get("content", "")) for m in messages if isinstance(m, dict) and m.get("role") == "user"]
+        if len(user_messages) <= 1:
+            return ""
+        for msg in reversed(user_messages[:-1]):
+            msg = str(msg).strip()
+            if not msg or self._is_title_generation_task(msg):
+                continue
+            stripped = self._strip_all_tool_instructions(msg)
+            if len(stripped) >= 25 and not self._is_generic_tool_command(stripped):
+                return stripped
+        return ""
+
+    def _is_generic_tool_command(self, text: str) -> bool:
+        q = text.lower().strip(" .,:;!?\n\t")
+        generic = {
+            "поищи", "найди", "проверь", "посмотри", "искать", "поиск", "на интернете", "в интернете",
+            "на gis", "в gis", "в гис", "gis", "гис", "в базе", "в базе знаний", "в фондовых данных",
+            "поищи на интернете", "поищи в интернете", "поищи на gis", "поищи в gis", "поищи в гис",
+        }
+        return q in generic or len(q.split()) <= 3 and any(x in q for x in ["интернет", "gis", "гис", "баз", "фонд"])
 
     def _describe_plan(self, plan: dict[str, Any]) -> str:
         calls = []
@@ -430,11 +553,14 @@ class Pipe:
             return False
         if plan.get("answer_from_history"):
             return False
-        if plan.get("explicit_kb_only"):
+        if plan.get("explicit_kb_only") or plan.get("explicit_gis_only"):
             return False
-        if plan.get("run_web_initial"):
+        # Explicit Web request runs Web, but should not cause KB/GIS unless explicitly combined.
+        if plan.get("run_web_initial") or plan.get("explicit_web_only") or plan.get("explicit_web"):
             return True
         if not self.valves.KB_FIRST_POLICY:
+            return False
+        if not plan.get("web_fallback_allowed", True):
             return False
         useful_kb = self._count_useful_results(kb_results)
         if self.valves.WEB_ONLY_IF_KB_EMPTY:
@@ -587,14 +713,22 @@ class Pipe:
         return self._dedupe_keep_order([x for x in queries if x.strip()])[: max(1, self.valves.KB_FACT_QUERY_LIMIT)]
 
     def _strip_search_instruction(self, query: str) -> str:
+        return self._strip_all_tool_instructions(query)
+
+    def _strip_all_tool_instructions(self, query: str) -> str:
         patterns = [
             r"поищи\s+в\s+базе\s+знаний", r"поищи\s+в\s+фондовых\s+данных", r"поищи\s+в\s+фонде",
-            r"найди\s+в\s+базе\s+знаний", r"найди\s+в\s+фондовых\s+данных",
+            r"найди\s+в\s+базе\s+знаний", r"найди\s+в\s+фондовых\s+данных", r"поищи\s+на\s+интернете",
+            r"поищи\s+в\s+интернете", r"найди\s+в\s+интернете", r"поищи\s+в\s+сети", r"поищи\s+на\s+web",
+            r"поищи\s+в\s+web", r"поищи\s+на\s+gis", r"поищи\s+в\s+gis", r"поищи\s+в\s+гис",
+            r"найди\s+в\s+gis", r"найди\s+в\s+гис", r"проверь\s+gis", r"проверь\s+гис",
         ]
         out = query
-        for p in patterns:
-            out = re.sub(p, "", out, flags=re.I)
-        return re.sub(r"\s+", " ", out).strip(" .,:;\n\t") or query
+        for pat in patterns:
+            out = re.sub(pat, "", out, flags=re.I)
+        # Remove leftover short tool-only prepositions.
+        out = re.sub(r"\b(поищи|найди|проверь|посмотри)\b", "", out, flags=re.I)
+        return re.sub(r"\s+", " ", out).strip(" .,:;\n\t") or ""
 
     def _extract_geology_entity(self, query: str) -> str:
         # Keep it conservative: extract a phrase around Лекын/Тальбей if present.
@@ -683,10 +817,51 @@ class Pipe:
             return {"results": [{"source": "OWUI Web Search", "content": msg}], "notes": [msg]}
         await self._emit(event_emitter, f"🌐 Web Agent → POST {self.valves.WEB_SEARCH_ENDPOINT}", done=False)
         data = await self._owui_request("POST", self.valves.WEB_SEARCH_ENDPOINT, token=token, json_body={"queries": [query]})
-        results = self._normalize_web_results(data)
-        await self._emit(event_emitter, f"🌐 Web Agent ← {len(results)} source(s)", done=False)
+        raw_results = self._normalize_web_results(data)
+        if self.valves.FILTER_IRRELEVANT_WEB_RESULTS:
+            results = self._filter_web_results_for_query(query, raw_results)
+            dropped = len(raw_results) - len(results)
+            if dropped:
+                await self._emit(event_emitter, f"🌐 Web Agent filtered out {dropped} irrelevant source(s)", done=False)
+        else:
+            results = raw_results
+        await self._emit(event_emitter, f"🌐 Web Agent ← {len(results)} relevant source(s)", done=False)
         await self._emit(event_emitter, f"✅ Web Agent finished: {len(results)} source(s)", done=False)
-        return {"results": results, "notes": [f"Web search returned {len(results)} source(s)."]}
+        return {"results": results, "notes": [f"Web search returned {len(raw_results)} source(s), kept {len(results)} relevant source(s)."]}
+
+    def _filter_web_results_for_query(self, query: str, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not results:
+            return []
+        keywords = self._web_relevance_keywords(query)
+        # If we cannot derive meaningful keywords, avoid over-filtering.
+        if not keywords:
+            return results
+        kept = []
+        for r in results:
+            hay = " ".join(str(r.get(k, "")) for k in ("source", "url", "content")).lower()
+            hits = sum(1 for kw in keywords if kw in hay)
+            if hits >= 1:
+                r["relevance_hits"] = hits
+                kept.append(r)
+        return kept
+
+    def _web_relevance_keywords(self, query: str) -> list[str]:
+        q = query.lower()
+        high_signal = []
+        for kw in [
+            "лекын", "тальбей", "тальбейск", "месторожд", "геолог", "геохим", "литолог", "структур",
+            "разлом", "руд", "аномал", "пирит", "колчедан", "скваж", "фланг",
+        ]:
+            if kw in q:
+                high_signal.append(kw)
+        # Also include long non-stopword tokens from the query.
+        stop = {"какие", "конкретные", "использовались", "поищи", "найди", "интернет", "интернете", "данные", "результаты", "для", "как", "что", "где", "были", "или", "это"}
+        tokens = re.findall(r"[a-zа-яёA-ZА-ЯЁ][a-zа-яёA-ZА-ЯЁ\-]{4,}", query)
+        for t in tokens:
+            tl = t.lower().strip("-")
+            if tl not in stop and len(tl) >= 5:
+                high_signal.append(tl[:12])
+        return self._dedupe_keep_order(high_signal)[:12]
 
     def _normalize_web_results(self, data: Any) -> list[dict[str, Any]]:
         candidates: list[Any] = []
@@ -786,17 +961,21 @@ class Pipe:
         system = (
             "You are the Synthesis Agent in a multi-agent deep research pipeline. "
             "Answer in the same language as the latest user message unless asked otherwise. "
-            "Use chat history to resolve references and to avoid repeating searches. "
-            "Use only supplied chat history and agent results for source-grounded claims. "
+            "Use chat history ONLY to resolve references and understand follow-up intent. "
+            "Do NOT present chat history as current tool evidence. Only CURRENT AGENT RESULTS may be cited as retrieved evidence. "
+            "If a fact is known only from chat history, label it as 'from previous conversation', not as KB/Web/GIS evidence. "
             "Separate KB, Web and GIS evidence. Do not merge conflicting geological models; mark hypotheses explicitly. "
-            "If Web was skipped by policy, do not invent web evidence. If GIS is only metadata, say it is metadata only. "
-            "Structure the answer with a brief conclusion, details, sources/limitations, and optional follow-up questions."
+            "If Web was skipped by policy or returned no relevant results, say so. If GIS is only metadata, say it is metadata only. "
+            "Do NOT write a final 'Sources' section; deterministic clickable sources will be appended by the pipe. "
+            "Structure the answer with a brief conclusion, details, limitations, and optional follow-up questions."
         )
+        standalone = str(plan.get("standalone_query") or query)
         user = (
             f"Latest user message:\n{query}\n\n"
-            f"Chat history considered by supervisor:\n{chat_history}\n\n"
+            f"Standalone research query used for current tools:\n{standalone}\n\n"
+            f"Chat history for context only, not current evidence:\n{chat_history}\n\n"
             f"Supervisor plan:\n{json.dumps(plan, ensure_ascii=False)}\n\n"
-            f"Agent results:\n{chr(10).join(context_parts) if context_parts else 'No external agent results; answer from chat history if possible.'}\n\n"
+            f"CURRENT AGENT RESULTS ONLY:\n{chr(10).join(context_parts) if context_parts else 'No current external agent results; answer from chat history only if possible and label it clearly.'}\n\n"
             f"Errors, if any:\n{json.dumps(errors, ensure_ascii=False)}"
         )
         return [{"role": "system", "content": system}, {"role": "user", "content": user}]
@@ -1103,6 +1282,10 @@ class Pipe:
                 seen.add(key)
                 out.append(r)
         return out
+
+    def _preview(self, value: Any, limit: int = 200) -> str:
+        text = str(value or "").replace("\n", " ").strip()
+        return text[:limit] + ("…" if len(text) > limit else "")
 
     def _short_json(self, data: Any, limit: int = 2000) -> str:
         try:
