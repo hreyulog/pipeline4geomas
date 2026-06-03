@@ -1,7 +1,7 @@
 """
 title: OWUI Deep Research LangGraph Pipeline
 author: ChatGPT
-version: 0.1.3-debug
+version: 0.1.4-debugfix
 license: MIT
 requirements: httpx>=0.27.0, pydantic>=2.0.0, langgraph>=0.2.0
 
@@ -79,7 +79,7 @@ class Pipeline:
         ENABLE_KB_AGENT: bool = Field(default=True)
         ENABLE_WEB_AGENT: bool = Field(default=True)
         ENABLE_GIS_AGENT: bool = Field(default=True)
-        AUTO_ROUTE_WITH_LLM: bool = Field(default=True)
+        AUTO_ROUTE_WITH_LLM: bool = Field(default=False)
 
         WEB_SEARCH_ENDPOINT: str = Field(default="/api/v1/retrieval/process/web/search")
         INDEX_WEB_RESULTS: bool = Field(default=False)
@@ -102,6 +102,18 @@ class Pipeline:
         DEBUG_PRINT_RAW_RESPONSES: bool = Field(
             default=True,
             description="Print shortened raw HTTP responses for OWUI/GIS/LLM calls.",
+        )
+        BYPASS_TITLE_GENERATION_TASKS: bool = Field(
+            default=True,
+            description="Bypass research graph for Open WebUI automatic chat-title generation prompts.",
+        )
+        USE_QUERY_DOC_FALLBACK: bool = Field(
+            default=False,
+            description="Call /api/v1/retrieval/query/doc after collection search returns no chunks. Disabled by default because some OWUI versions raise hybrid_bm25_weight errors.",
+        )
+        OWUI_HYBRID_BM25_WEIGHT: float = Field(
+            default=0.5,
+            description="Compatibility field for OWUI retrieval endpoints that expect hybrid_bm25_weight.",
         )
 
     def __init__(self):
@@ -212,6 +224,10 @@ class Pipeline:
             query = str(body.get("user_message", ""))
         if not query.strip():
             return "Error: no user message found in request body."
+
+        if self.valves.BYPASS_TITLE_GENERATION_TASKS and self._is_title_generation_task(query):
+            self._debug("bypass:title_generation_task", {"query_preview": query[:300]})
+            return self._simple_title_response(query)
 
         token = self._resolve_token(__user__)
         self._debug("request context", {
@@ -482,13 +498,21 @@ class Pipeline:
         return ids
 
     async def _search_knowledge_base(self, token: str, kb_id: str, query: str) -> list[dict[str, Any]]:
-        # Try both known OWUI retrieval shapes; exact endpoint can vary by OWUI version.
-        payloads = [
-            ("/api/v1/retrieval/query/collection", {"collection_names": [kb_id], "query": query, "k": self.valves.KB_TOP_K}),
-            ("/api/v1/retrieval/query/doc", {"collection_name": kb_id, "query": query, "k": self.valves.KB_TOP_K}),
-        ]
-        last_error = None
         self._debug("search_knowledge_base:start", {"kb_id": kb_id, "query": query[:300]})
+        base_payload = {
+            "query": query,
+            "k": self.valves.KB_TOP_K,
+            # OWUI compatibility: some retrieval implementations read this attr even
+            # when hybrid search is not explicitly enabled.
+            "hybrid_bm25_weight": self.valves.OWUI_HYBRID_BM25_WEIGHT,
+        }
+        payloads = [
+            ("/api/v1/retrieval/query/collection", {"collection_names": [kb_id], **base_payload}),
+        ]
+        if self.valves.USE_QUERY_DOC_FALLBACK:
+            payloads.append(("/api/v1/retrieval/query/doc", {"collection_name": kb_id, **base_payload}))
+
+        last_error = None
         for path, payload in payloads:
             try:
                 self._debug("search_knowledge_base:request", {"path": path, "payload": payload})
@@ -507,13 +531,14 @@ class Pipeline:
                         for chunk in chunks
                     ]
             except Exception as exc:
+                last_error = exc
                 self._debug("search_knowledge_base:request_failed", {"path": path, "error": f"{type(exc).__name__}: {exc}"})
                 traceback.print_exc()
-                last_error = exc
                 continue
-        if last_error:
-            raise last_error
-        return []
+
+        if last_error and self.valves.USE_QUERY_DOC_FALLBACK:
+            return [{"source": f"KB:{kb_id}", "content": f"Search failed: {type(last_error).__name__}: {last_error}"}]
+        return [{"source": f"KB:{kb_id}", "content": "No chunks returned from /api/v1/retrieval/query/collection for this query and KB ID."}]
 
     def _normalize_retrieval_results(self, data: Any) -> list[dict[str, Any]]:
         chunks: list[dict[str, Any]] = []
@@ -573,10 +598,12 @@ class Pipeline:
     def _normalize_web_results(self, data: Any) -> list[dict[str, Any]]:
         candidates: list[Any] = []
         if isinstance(data, dict):
-            for key in ("results", "data", "documents", "sources"):
+            for key in ("items", "results", "data", "documents", "sources"):
                 val = data.get(key)
                 if isinstance(val, list):
                     candidates.extend(self._flatten_once(val))
+            if not candidates and isinstance(data.get("filenames"), list):
+                candidates.extend({"link": u, "title": u, "snippet": ""} for u in data.get("filenames", []))
             if not candidates and data:
                 candidates.append(data)
         elif isinstance(data, list):
@@ -620,18 +647,22 @@ class Pipeline:
         self._debug("gis_research:start", {"query": query[:300], "base_url": self.valves.GIS_BASE_URL, "endpoint": self.valves.GIS_HEALTH_ENDPOINT})
         data = await self._gis_request("POST", self.valves.GIS_HEALTH_ENDPOINT, json_body={})
         self._debug("gis_research:raw_response", self._short_json(data, 3000))
-        prompt = (
-            "You are a GIS research agent. Summarize whether the GIS API response is relevant "
-            "to the user query. Keep it concise and mention what endpoint was called.\n\n"
-            f"User query: {query}\n"
-            f"Endpoint: {self.valves.GIS_HEALTH_ENDPOINT}\n"
-            f"GIS response JSON: {self._short_json(data, 6000)}"
-        )
-        summary = await self._chat_completion(
-            [{"role": "user", "content": prompt}],
-            temperature=0.1,
-            max_tokens=800,
-        )
+        projects = data.get("projects", []) if isinstance(data, dict) else []
+        if isinstance(projects, list) and projects:
+            lines = []
+            for p in projects[:20]:
+                if isinstance(p, dict):
+                    lines.append(
+                        f"- {p.get('id', '<no-id>')}: {p.get('name', '<no-name>')} "
+                        f"({p.get('layers_count', '?')} layers, attachments={p.get('has_attachments', '?')})"
+                    )
+            summary = (
+                f"GIS endpoint {self.valves.GIS_HEALTH_ENDPOINT} returned {len(projects)} available project(s).\n"
+                + "\n".join(lines)
+                + "\nThis is project metadata only; detailed anomaly/well recommendations require querying project layers or analysis endpoints next."
+            )
+        else:
+            summary = f"GIS endpoint {self.valves.GIS_HEALTH_ENDPOINT} returned: {self._short_json(data, 3000)}"
         return [{"source": f"GIS:{self.valves.GIS_HEALTH_ENDPOINT}", "content": summary, "metadata": data}]
 
     async def _synthesize(self, state: ResearchState) -> str:
@@ -733,8 +764,8 @@ class Pipeline:
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
         content = msg.get("content")
-        if content is None:
-            content = msg.get("reasoning_content") or choice.get("text") or ""
+        if not content:
+            content = msg.get("reasoning_content") or msg.get("reasoning") or choice.get("text") or ""
         return str(content)
 
     async def _owui_request(
@@ -871,7 +902,22 @@ class Pipeline:
         raise ValueError(f"No JSON object found in: {text[:200]}")
 
     def _split_csv(self, value: str) -> list[str]:
-        return [x.strip() for x in (value or "").split(",") if x.strip()]
+        blocked = {"-", "none", "null", "n/a", "na"}
+        return [x.strip() for x in (value or "").split(",") if x.strip() and x.strip().lower() not in blocked]
+
+    def _is_title_generation_task(self, query: str) -> bool:
+        q = (query or "").lstrip()
+        return q.startswith("### Task:\nGenerate a concise, 3-5 word title") or 'JSON format: { "title":' in q
+
+    def _simple_title_response(self, query: str) -> str:
+        # Open WebUI sometimes sends internal title-generation prompts through
+        # the selected model. Do not run KB/Web/GIS research for those prompts.
+        lower = query.lower()
+        if "геофиз" in lower or "бурен" in lower or "скваж" in lower:
+            return json.dumps({"title": "🗺️ Георазведочный анализ"}, ensure_ascii=False)
+        if "pipeline" in lower or "langgraph" in lower:
+            return json.dumps({"title": "🔧 Pipeline Debug"}, ensure_ascii=False)
+        return json.dumps({"title": "🧭 Research Chat"}, ensure_ascii=False)
 
     def _flatten_once(self, value: list[Any]) -> list[Any]:
         out: list[Any] = []
