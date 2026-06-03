@@ -1,7 +1,7 @@
 """
 title: OWUI Deep Research LangGraph Pipeline
 author: ChatGPT
-version: 0.1.6-external-event-api
+version: 0.1.7-auto-event-defaults
 license: MIT
 requirements: httpx>=0.27.0, pydantic>=2.0.0, langgraph>=0.2.0
 
@@ -12,6 +12,14 @@ Important compatibility note:
 Some Open WebUI Pipelines runners call `pipe()` synchronously. Therefore the
 public `pipe()` method in this file is intentionally `def pipe(...)`, not
 `async def pipe(...)`. It runs the async graph internally.
+
+v0.1.7 changes:
+- Defaults OWUI_BASE_URL to http://87.228.65.110:8503.
+- Defaults DEFAULT_KNOWLEDGE_IDS to 2a0b4bcd-aa58-452e-a01d-e90cd16a3229.
+- External Event API token is optional; the code automatically reuses OWUI_SERVICE_TOKEN
+  or the current user token when available.
+- Merges top-level kwargs such as messages/metadata/headers into body before event-context
+  detection, improving automatic chat_id/message_id discovery when OWUI forwards them.
 """
 
 import asyncio
@@ -62,7 +70,7 @@ class Pipeline:
         LLM_MAX_TOKENS: int = Field(default=4096)
 
         OWUI_BASE_URL: str = Field(
-            default=os.getenv("OWUI_BASE_URL", "http://open-webui:3000"),
+            default=os.getenv("OWUI_BASE_URL", "http://87.228.65.110:8503"),
             description="Open WebUI base URL as seen from the Pipelines container/process.",
         )
         OWUI_SERVICE_TOKEN: str = Field(
@@ -70,7 +78,7 @@ class Pipeline:
             description="Optional service token. If empty, the pipeline tries __user__['token'].",
         )
         DEFAULT_KNOWLEDGE_IDS: str = Field(
-            default=os.getenv("DEFAULT_KNOWLEDGE_IDS", ""),
+            default=os.getenv("DEFAULT_KNOWLEDGE_IDS", "2a0b4bcd-aa58-452e-a01d-e90cd16a3229"),
             description="Comma-separated KB IDs. If empty, the KB agent lists visible KBs and searches up to KB_MAX_AUTO_KB.",
         )
         KB_TOP_K: int = Field(default=5)
@@ -125,7 +133,7 @@ class Pipeline:
         )
         EXTERNAL_EVENT_API_TOKEN: str = Field(
             default=os.getenv("OWUI_EVENT_API_TOKEN", ""),
-            description="Optional token for Open WebUI event API. If empty, OWUI_SERVICE_TOKEN or current user token is used.",
+            description="Optional token for Open WebUI event API. Leave empty: the code automatically reuses OWUI_SERVICE_TOKEN or the current user token.",
         )
         EXTERNAL_EVENT_CHAT_ID: str = Field(
             default=os.getenv("OWUI_EVENT_CHAT_ID", ""),
@@ -333,6 +341,17 @@ class Pipeline:
             body = kwargs.get("body", {})
         if __user__ is None:
             __user__ = kwargs.get("__user__") or (body.get("user") if isinstance(body, dict) else None) or {}
+        if isinstance(body, dict):
+            # External Pipelines runners often pass useful values as top-level kwargs
+            # rather than inside body. Merge them in so message parsing and external
+            # event-context discovery can see them. Existing body values win.
+            for key in (
+                "user_message", "model_id", "messages", "metadata", "__metadata__",
+                "meta", "params", "request", "headers", "request_headers",
+                "chat_id", "chatId", "message_id", "messageId",
+            ):
+                if key in kwargs and key not in body:
+                    body[key] = kwargs[key]
         if __event_emitter__ is None:
             __event_emitter__ = kwargs.get("__event_emitter__")
         return body, __user__, __event_emitter__
