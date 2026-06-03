@@ -1,11 +1,17 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.1.0-external-llm-native-tool-loop
+version: 0.1.1-external-llm-native-tool-loop-stable
 license: MIT
 required_open_webui_version: 0.7.0
 requirements: pydantic>=2.0.0, httpx>=0.27.0
 
 Native Open WebUI Pipe that runs a pure native function-calling tool loop.
+
+v0.1.1 changes:
+- Adds guardrails for repeated tool calls and non-informative tool results.
+- Automatically synthesizes after an informative tool round instead of letting the model loop forever.
+- Truncates large tool results before sending them back to the model.
+- Sanitizes pathological repeated-token final answers.
 
 v0.1.0 changes:
 - Restores external OpenAI-compatible LLM configuration via LLM_BASE_URL / LLM_API_KEY / LLM_MODEL.
@@ -142,9 +148,16 @@ class Pipe:
             default="",
             description="Deprecated in v0.1.0. Use LLM_MODEL instead.",
         )
-        MAX_ITERATIONS: int = Field(default=8, description="Maximum native tool-call iterations.")
-        LLM_TEMPERATURE: float = Field(default=0.2)
-        LLM_MAX_TOKENS: int = Field(default=4096)
+        MAX_ITERATIONS: int = Field(default=5, description="Maximum native tool-call iterations. Lower default prevents long repeated tool loops.")
+        LLM_TEMPERATURE: float = Field(default=0.15)
+        LLM_MAX_TOKENS: int = Field(default=2048)
+        FINAL_MAX_TOKENS: int = Field(default=2048, description="Max tokens for the final no-tools answer.")
+        TOOL_RESULT_MAX_CHARS: int = Field(default=12000, description="Max chars per tool result passed back to the LLM.")
+        MAX_SAME_TOOL_SIGNATURE_CALLS: int = Field(default=1, description="Skip exact repeated tool calls after this many executions.")
+        MAX_CONSECUTIVE_UNINFORMATIVE_ROUNDS: int = Field(default=1, description="Stop if tool rounds keep returning empty/low-value results.")
+        FORCE_FINAL_AFTER_INFORMATIVE_ROUND: bool = Field(default=True, description="After a round returns useful tool results, synthesize final answer without letting the model repeatedly call the same tools.")
+        MIN_INFORMATIVE_TOOL_CHARS: int = Field(default=200, description="Tool result length threshold for considering a round informative.")
+        REMOVE_PATHOLOGICAL_REPETITION: bool = Field(default=True, description="Cut off pathological repeated words/phrases in final output.")
 
         SYSTEM_PROMPT: str = Field(
             default=(
@@ -201,7 +214,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.1.0", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.1.1", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -324,7 +337,8 @@ class Pipe:
             yield f"Native tool loop failed: {type(exc).__name__}: {exc}"
             return
 
-        yield answer or "No response produced."
+        answer = self._sanitize_final_answer(answer or "No response produced.")
+        yield answer
         elapsed = time.time() - started
         await self._emit(__event_emitter__, f"✅ Native tool loop finished in {elapsed:.1f}s", done=True)
 
@@ -341,17 +355,21 @@ class Pipe:
     ) -> str:
         """Run an OpenAI-compatible native tool loop against LLM_BASE_URL.
 
-        This intentionally does NOT call Open WebUI's generate_chat_completion(),
-        because that path requires the underlying model to be registered in OWUI
-        and caused "Model not found" for raw vLLM model names.
+        v0.1.1 intentionally keeps the native tool loop, but adds guardrails:
+        - skip exact repeated tool calls;
+        - stop after useful tool evidence is collected;
+        - stop after non-informative rounds;
+        - synthesize a final answer without tools once enough evidence exists.
         """
         current_messages = self._build_agent_messages(messages)
         tools_param = self._build_openai_tools_param(tools_dict)
 
-        # Direct tool servers can contribute system prompts; append them before
-        # sending to the external OpenAI-compatible endpoint.
         wrapped = self._append_direct_tool_server_prompts({"messages": current_messages}, extra_params)
         current_messages = wrapped.get("messages", current_messages)
+
+        executed_signatures: dict[str, int] = {}
+        informative_result_seen = False
+        consecutive_uninformative_rounds = 0
 
         for iteration in range(1, max(1, self.valves.MAX_ITERATIONS) + 1):
             await self._emit(event_emitter, f"🔁 Tool loop iteration {iteration}/{self.valves.MAX_ITERATIONS}", done=False)
@@ -360,6 +378,7 @@ class Pipe:
                 messages=current_messages,
                 tools_param=tools_param,
                 use_tools=bool(tools_param),
+                max_tokens=self.valves.LLM_MAX_TOKENS,
             )
 
             message = self._first_message_from_completion(response)
@@ -371,14 +390,14 @@ class Pipe:
 
             if not tool_calls:
                 if content:
-                    return content
+                    return self._sanitize_final_answer(content)
                 reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
                 self._debug("no_tool_calls_empty_content", {"reasoning_preview": truncate_text(reasoning, 500)})
                 final_messages = current_messages + [
                     {"role": "assistant", "content": ""},
                     {"role": "user", "content": "Provide your final answer now, based on the conversation and any tool results so far. Do not call tools. Put the final answer in message.content."},
                 ]
-                return await self._final_without_tools(final_messages)
+                return self._sanitize_final_answer(await self._final_without_tools(final_messages))
 
             if not isinstance(tool_calls, Sequence) or isinstance(tool_calls, (str, bytes)):
                 return f"Malformed model response: tool_calls is {type(tool_calls).__name__}. Content: {content}"
@@ -387,32 +406,102 @@ class Pipe:
             if not normalized_tool_calls:
                 return content or "Model returned malformed tool calls and no final content."
 
+            # Drop exact repeated tool calls. This prevents loops like
+            # search_knowledge_files/query_knowledge_files repeated for many minutes.
+            filtered_tool_calls: list[dict[str, Any]] = []
+            skipped_repeats: list[str] = []
+            for tc in normalized_tool_calls:
+                sig = self._tool_call_signature(tc)
+                count = executed_signatures.get(sig, 0)
+                if count >= max(0, self.valves.MAX_SAME_TOOL_SIGNATURE_CALLS):
+                    skipped_repeats.append(((tc.get("function") or {}).get("name") or "unknown"))
+                    continue
+                executed_signatures[sig] = count + 1
+                filtered_tool_calls.append(tc)
+
+            if skipped_repeats:
+                await self._emit(
+                    event_emitter,
+                    f"⏭️ Skipped repeated tool call(s): {', '.join(skipped_repeats[:4])}{'…' if len(skipped_repeats) > 4 else ''}",
+                    done=False,
+                )
+
+            if not filtered_tool_calls:
+                await self._emit(event_emitter, "🛑 No new tool calls left; generating final answer", done=False)
+                current_messages.append({
+                    "role": "user",
+                    "content": "You attempted to repeat tool calls that were already executed. Stop using tools and provide a concise final answer from the evidence gathered so far.",
+                })
+                return self._sanitize_final_answer(await self._final_without_tools(current_messages))
+
             current_messages.append({
                 "role": "assistant",
                 "content": content,
-                "tool_calls": normalized_tool_calls,
+                "tool_calls": filtered_tool_calls,
             })
 
-            names = [((tc.get("function") or {}).get("name") or "unknown") for tc in normalized_tool_calls]
+            names = [((tc.get("function") or {}).get("name") or "unknown") for tc in filtered_tool_calls]
             await self._emit(event_emitter, f"🧰 Tool calls: {', '.join(names)}", done=False)
 
-            for tool_call in normalized_tool_calls:
+            round_informative = False
+            round_total_chars = 0
+            for tool_call in filtered_tool_calls:
                 result = await self._execute_tool_call(tool_call, tools_dict, {**extra_params, "__messages__": current_messages}, event_emitter)
+                result_content = self._compact_tool_result_for_llm(result.get("content", ""))
+                round_total_chars += len(result_content or "")
+                if self._tool_result_is_informative(result_content):
+                    round_informative = True
                 current_messages.append({
                     "role": "tool",
                     "tool_call_id": result["tool_call_id"],
-                    "content": result["content"],
+                    "content": result_content,
                 })
+
+            if round_informative:
+                informative_result_seen = True
+                consecutive_uninformative_rounds = 0
+            else:
+                consecutive_uninformative_rounds += 1
+
+            self._debug("tool_round_summary", {
+                "iteration": iteration,
+                "round_informative": round_informative,
+                "round_total_chars": round_total_chars,
+                "consecutive_uninformative_rounds": consecutive_uninformative_rounds,
+            })
+
+            # The common research pattern is: one round of knowledge/web tools is enough
+            # to synthesize. Letting Qwen keep calling the same tools can cause very long
+            # loops and pathological repetition.
+            if informative_result_seen and self.valves.FORCE_FINAL_AFTER_INFORMATIVE_ROUND:
+                await self._emit(event_emitter, "🧩 Tool evidence collected; generating final answer", done=False)
+                current_messages.append({
+                    "role": "user",
+                    "content": (
+                        "You have collected current tool evidence. Now provide the final answer. "
+                        "Do not call any more tools. Be concise, cite the most relevant sources by name, "
+                        "and avoid repeating words or phrases."
+                    ),
+                })
+                return self._sanitize_final_answer(await self._final_without_tools(current_messages))
+
+            if consecutive_uninformative_rounds > max(0, self.valves.MAX_CONSECUTIVE_UNINFORMATIVE_ROUNDS):
+                await self._emit(event_emitter, "🛑 Tool results are not adding new information; generating final answer", done=False)
+                current_messages.append({
+                    "role": "user",
+                    "content": "Tool results did not add useful evidence. Stop using tools and answer with what is known, including limitations.",
+                })
+                return self._sanitize_final_answer(await self._final_without_tools(current_messages))
 
         await self._emit(event_emitter, f"⚠️ Max tool iterations reached ({self.valves.MAX_ITERATIONS}); generating final answer", done=False)
         current_messages.append({
             "role": "user",
-            "content": "Maximum tool iterations reached. Provide the best final answer from the tool results so far. Do not call tools.",
+            "content": "Maximum tool iterations reached. Provide the best final answer from the tool results so far. Do not call tools. Avoid repetition.",
         })
-        return await self._final_without_tools(current_messages)
+        return self._sanitize_final_answer(await self._final_without_tools(current_messages))
 
     async def _final_without_tools(self, messages: list[dict[str, Any]]) -> str:
-        response = await self._external_chat_completion(messages=messages, tools_param=None, use_tools=False)
+        response = await self._external_chat_completion(messages=messages, tools_param=None, use_tools=False, max_tokens=self.valves.FINAL_MAX_TOKENS)
         message = self._first_message_from_completion(response)
         if isinstance(message, Mapping):
             content = message.get("content") or ""
@@ -429,6 +518,7 @@ class Pipe:
         messages: list[dict[str, Any]],
         tools_param: Optional[list[dict[str, Any]]] = None,
         use_tools: bool = True,
+        max_tokens: Optional[int] = None,
     ) -> dict[str, Any]:
         base_url = (self.valves.LLM_BASE_URL or "").strip().rstrip("/")
         if not base_url:
@@ -444,7 +534,9 @@ class Pipe:
             "messages": messages,
             "stream": False,
             "temperature": self.valves.LLM_TEMPERATURE,
-            "max_tokens": self.valves.LLM_MAX_TOKENS,
+            "max_tokens": max_tokens or self.valves.LLM_MAX_TOKENS,
+            "frequency_penalty": 0.2,
+            "presence_penalty": 0.0,
         }
         if use_tools and tools_param:
             payload["tools"] = tools_param
@@ -731,6 +823,56 @@ class Pipe:
                     await self._emit_raw(event_emitter, {"type": "source", "data": source})
             except Exception as exc:
                 self._debug("tool:citation_failed", {"tool": tool_name, "error": str(exc)})
+        return self._compact_tool_result_for_llm(text)
+
+    def _compact_tool_result_for_llm(self, text: Any) -> str:
+        text = self._stringify_tool_result(text)
+        if not text:
+            return ""
+        # Avoid sending giant citation/tool payloads back into the LLM.
+        limit = max(1000, int(self.valves.TOOL_RESULT_MAX_CHARS))
+        if len(text) <= limit:
+            return text
+        return text[:limit] + "\n...[tool result truncated]"
+
+    def _tool_result_is_informative(self, text: Any) -> bool:
+        text = self._stringify_tool_result(text).strip()
+        if not text or text in {"[]", "{}", "null", "None"}:
+            return False
+        if text.startswith("Error executing") or text.startswith("Tool '"):
+            return False
+        return len(text) >= max(1, int(self.valves.MIN_INFORMATIVE_TOOL_CHARS))
+
+    def _tool_call_signature(self, tool_call: dict[str, Any]) -> str:
+        func = tool_call.get("function") if isinstance(tool_call, dict) else None
+        if not isinstance(func, Mapping):
+            return str(uuid.uuid4())
+        name = str(func.get("name") or "")
+        args = self._parse_tool_args(func.get("arguments", "{}"))
+        try:
+            args_text = json.dumps(args, ensure_ascii=False, sort_keys=True)
+        except Exception:
+            args_text = str(args)
+        return f"{name}:{args_text}"
+
+    def _sanitize_final_answer(self, text: Any) -> str:
+        text = self._stringify_tool_result(text)
+        if not self.valves.REMOVE_PATHOLOGICAL_REPETITION or not text:
+            return text
+        # Cut off obvious consecutive repeated words, e.g. "эпидот-эпидот-эпидот...".
+        pattern = re.compile(r"\b([\wА-Яа-яЁё-]{4,})\b(?:[\s,;:\-–—()]*\1\b){8,}", flags=re.IGNORECASE)
+        m = pattern.search(text)
+        if m:
+            cut = text[:m.start()].rstrip()
+            if cut:
+                return cut + "\n\n[Ответ был обрезан: обнаружено патологическое повторение текста.]"
+        # Also collapse very long repeated short phrases.
+        phrase_pattern = re.compile(r"(.{20,120}?)(?:\s*\1){5,}", flags=re.DOTALL)
+        m = phrase_pattern.search(text)
+        if m:
+            cut = text[:m.start()].rstrip()
+            if cut:
+                return cut + "\n\n[Ответ был обрезан: обнаружено повторение фразы.]"
         return text
 
     def _stringify_tool_result(self, value: Any) -> str:
