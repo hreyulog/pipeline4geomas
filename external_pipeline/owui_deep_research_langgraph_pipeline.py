@@ -1,18 +1,17 @@
 """
 title: OWUI Deep Research LangGraph Pipeline
 author: ChatGPT
-version: 0.1.0
+version: 0.1.1
 license: MIT
 requirements: httpx>=0.27.0, pydantic>=2.0.0, langgraph>=0.2.0
 
-Upload this file to Open WebUI Pipelines. It is a single-file MVP for a
-multi-agent research pipeline:
-
+MVP multi-agent research Pipeline for Open WebUI:
 OWUI -> Pipeline -> LangGraph supervisor -> KB / Web / GIS nodes -> synthesis.
 
-The implementation intentionally uses OpenAI-compatible HTTP calls instead of
-LangChain model wrappers so it can talk directly to vLLM, OpenRouter, LiteLLM,
-or any compatible /v1/chat/completions endpoint.
+Important compatibility note:
+Some Open WebUI Pipelines runners call `pipe()` synchronously. Therefore the
+public `pipe()` method in this file is intentionally `def pipe(...)`, not
+`async def pipe(...)`. It runs the async graph internally.
 """
 
 from __future__ import annotations
@@ -46,71 +45,53 @@ class ResearchState(TypedDict, total=False):
 
 class Pipeline:
     class Valves(BaseModel):
-        PIPELINE_NAME: str = Field(
-            default="OWUI Deep Research LangGraph",
-            description="Display name used in logs.",
-        )
+        PIPELINE_NAME: str = Field(default="OWUI Deep Research LangGraph")
 
         LLM_BASE_URL: str = Field(
             default=os.getenv("AGENT_LLM_BASE_URL", os.getenv("VLLM_BASE_URL", "http://host.docker.internal:11436/v1")),
-            description="OpenAI-compatible base URL, for example http://host.docker.internal:11436/v1 or https://openrouter.ai/api/v1.",
+            description="OpenAI-compatible base URL, e.g. http://host.docker.internal:11436/v1 or https://openrouter.ai/api/v1.",
         )
         LLM_API_KEY: str = Field(
             default=os.getenv("AGENT_LLM_API_KEY", os.getenv("VLLM_API_KEY", "EMPTY")),
-            description="API key for the OpenAI-compatible endpoint. Use EMPTY for local vLLM if no auth is configured.",
+            description="API key. Use EMPTY for local vLLM if no auth is configured.",
         )
         LLM_MODEL: str = Field(
             default=os.getenv("AGENT_LLM_MODEL", os.getenv("VLLM_MODEL", "Qwen/Qwen3.5-35B-A3B-GPTQ-Int4")),
             description="Model name passed to /v1/chat/completions.",
         )
-        LLM_TEMPERATURE: float = Field(default=0.2, description="Default model temperature.")
-        LLM_MAX_TOKENS: int = Field(default=4096, description="Max tokens for synthesis calls.")
+        LLM_TEMPERATURE: float = Field(default=0.2)
+        LLM_MAX_TOKENS: int = Field(default=4096)
 
         OWUI_BASE_URL: str = Field(
             default=os.getenv("OWUI_BASE_URL", "http://open-webui:3000"),
-            description="Base URL of the Open WebUI instance as seen from the Pipelines container/process.",
+            description="Open WebUI base URL as seen from the Pipelines container/process.",
         )
         OWUI_SERVICE_TOKEN: str = Field(
             default=os.getenv("OWUI_SERVICE_TOKEN", ""),
-            description="Optional service token. If empty, the pipeline uses __user__['token'] when OWUI provides it.",
+            description="Optional service token. If empty, the pipeline tries __user__['token'].",
         )
         DEFAULT_KNOWLEDGE_IDS: str = Field(
             default=os.getenv("DEFAULT_KNOWLEDGE_IDS", ""),
-            description="Comma-separated knowledge base IDs to search. If empty, the KB agent lists available KBs and searches up to KB_MAX_AUTO_KB knowledge bases.",
+            description="Comma-separated KB IDs. If empty, the KB agent lists visible KBs and searches up to KB_MAX_AUTO_KB.",
         )
-        KB_TOP_K: int = Field(default=5, description="Number of chunks requested per KB query.")
-        KB_MAX_AUTO_KB: int = Field(default=3, description="When DEFAULT_KNOWLEDGE_IDS is empty, search at most this many visible KBs.")
+        KB_TOP_K: int = Field(default=5)
+        KB_MAX_AUTO_KB: int = Field(default=3)
 
-        ENABLE_KB_AGENT: bool = Field(default=True, description="Enable knowledge-base research node.")
-        ENABLE_WEB_AGENT: bool = Field(default=True, description="Enable web-search research node through OWUI web search.")
-        ENABLE_GIS_AGENT: bool = Field(default=True, description="Enable GIS research node.")
-        AUTO_ROUTE_WITH_LLM: bool = Field(default=True, description="Use LLM router first, then fall back to keyword routing.")
+        ENABLE_KB_AGENT: bool = Field(default=True)
+        ENABLE_WEB_AGENT: bool = Field(default=True)
+        ENABLE_GIS_AGENT: bool = Field(default=True)
+        AUTO_ROUTE_WITH_LLM: bool = Field(default=True)
 
-        WEB_SEARCH_ENDPOINT: str = Field(
-            default="/api/v1/retrieval/process/web/search",
-            description="OWUI web search endpoint.",
-        )
-        INDEX_WEB_RESULTS: bool = Field(
-            default=False,
-            description="If true, index found URLs into INDEX_COLLECTION_NAME using /retrieval/process/web?overwrite=false. Keep false for first tests.",
-        )
-        INDEX_COLLECTION_NAME: str = Field(
-            default="pipeline-web-research",
-            description="Collection used when INDEX_WEB_RESULTS is enabled.",
-        )
-        MAX_WEB_URLS_TO_INDEX: int = Field(default=3, description="Max web result URLs to index per request.")
+        WEB_SEARCH_ENDPOINT: str = Field(default="/api/v1/retrieval/process/web/search")
+        INDEX_WEB_RESULTS: bool = Field(default=False)
+        INDEX_COLLECTION_NAME: str = Field(default="pipeline-web-research")
+        MAX_WEB_URLS_TO_INDEX: int = Field(default=3)
 
-        GIS_BASE_URL: str = Field(
-            default=os.getenv("GIS_BASE_URL", "http://host.docker.internal:10002"),
-            description="Base URL for arcgis_mcp REST API server.",
-        )
-        GIS_HEALTH_ENDPOINT: str = Field(
-            default="/list_projects",
-            description="Initial GIS endpoint used by the MVP GIS node. Replace with a specific endpoint later.",
-        )
+        GIS_BASE_URL: str = Field(default=os.getenv("GIS_BASE_URL", "http://host.docker.internal:10002"))
+        GIS_HEALTH_ENDPOINT: str = Field(default="/list_projects")
 
-        REQUEST_TIMEOUT_SECONDS: float = Field(default=120.0, description="HTTP and graph timeout in seconds.")
-        SHOW_DEBUG: bool = Field(default=False, description="Append debug notes and errors to final answer.")
+        REQUEST_TIMEOUT_SECONDS: float = Field(default=120.0)
+        SHOW_DEBUG: bool = Field(default=False)
 
     def __init__(self):
         self.name = "OWUI Deep Research LangGraph"
@@ -123,7 +104,8 @@ class Pipeline:
     async def on_shutdown(self):
         print(f"[pipeline] {self.name} stopped")
 
-    async def pipe(
+    # IMPORTANT: keep public pipe() synchronous for Open WebUI Pipelines compatibility.
+    def pipe(
         self,
         body: Any = None,
         __user__: Optional[Dict[str, Any]] = None,
@@ -132,18 +114,54 @@ class Pipeline:
         **kwargs,
     ) -> str:
         """
-        Preferred OWUI signature:
-            async def pipe(self, body: dict, __user__: dict, __event_emitter__=None)
-
-        Also handles the older Pipelines signature best-effort:
-            pipe(user_message: str, model_id: str, messages: list, body: dict)
+        OWUI Pipelines may call pipe() synchronously. If this is declared as
+        `async def pipe(...)`, some runner versions will log:
+        "coroutine 'Pipeline.pipe' was never awaited".
         """
+        return self._run_async(self._pipe_async(body, __user__, __event_emitter__, *args, **kwargs))
+
+    def _run_async(self, coro):
+        """Run async graph code from the synchronous Pipeline entrypoint."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+
+        # Defensive fallback if a future runner calls pipe() from a thread that
+        # already owns an event loop.
+        import threading
+
+        box = {"result": None, "error": None}
+
+        def runner():
+            try:
+                box["result"] = asyncio.run(coro)
+            except Exception as exc:
+                box["error"] = exc
+
+        t = threading.Thread(target=runner, daemon=True)
+        t.start()
+        t.join()
+        if box["error"]:
+            raise box["error"]
+        return box["result"]
+
+    async def _pipe_async(
+        self,
+        body: Any = None,
+        __user__: Optional[Dict[str, Any]] = None,
+        __event_emitter__=None,
+        *args,
+        **kwargs,
+    ) -> str:
         body, __user__, __event_emitter__ = self._normalize_pipe_args(
             body, __user__, __event_emitter__, args, kwargs
         )
 
         messages = body.get("messages", []) if isinstance(body, dict) else []
-        query = self._latest_user_message(messages) or str(body.get("user_message", ""))
+        query = self._latest_user_message(messages)
+        if not query and isinstance(body, dict):
+            query = str(body.get("user_message", ""))
         if not query.strip():
             return "Error: no user message found in request body."
 
@@ -205,7 +223,7 @@ class Pipeline:
             from langgraph.types import Send
         except Exception as exc:
             raise RuntimeError(
-                "Missing dependency 'langgraph'. Install pipeline requirements: "
+                "Missing dependency 'langgraph'. Install requirements: "
                 "pip install 'langgraph>=0.2.0' 'httpx>=0.27.0' 'pydantic>=2.0.0'"
             ) from exc
 
@@ -292,9 +310,9 @@ class Pipeline:
             "You are a router for a multi-agent research pipeline. "
             "Return strict JSON only: {\"agents\": [\"kb\", \"web\", \"gis\"]}.\n"
             "Rules:\n"
-            "- kb: use for internal/project/document/knowledge-base questions.\n"
-            "- web: use for current, external, public, or fact-checking questions.\n"
-            "- gis: use for maps, geospatial, ArcGIS, coordinates, layers, projects, geology, or spatial analysis.\n"
+            "- kb: internal/project/document/knowledge-base questions.\n"
+            "- web: current, external, public, or fact-checking questions.\n"
+            "- gis: maps, geospatial, ArcGIS, coordinates, layers, projects, geology, or spatial analysis.\n"
             "- If unsure, include kb and web.\n"
             f"Enabled agents: {enabled}\n"
             f"User query: {query}"
@@ -315,8 +333,8 @@ class Pipeline:
     def _heuristic_route(self, query: str, enabled: List[str]) -> List[str]:
         q = query.lower()
         selected = []
-        gis_words = ["gis", "arcgis", "map", "maps", "layer", "layers", "coordinate", "координ", "карта", "слой", "гео", "геолог", "spatial", "polygon", "raster"]
-        web_words = ["latest", "current", "today", "news", "web", "internet", "сейчас", "новост", "актуаль", "latest", "2026"]
+        gis_words = ["gis", "arcgis", "map", "maps", "layer", "coordinate", "координ", "карта", "слой", "гео", "геолог", "spatial", "polygon", "raster"]
+        web_words = ["latest", "current", "today", "news", "web", "internet", "сейчас", "новост", "актуаль", "2026"]
         kb_words = ["document", "docs", "kb", "knowledge", "internal", "project", "owui", "документ", "база", "знани", "проект"]
         if "gis" in enabled and any(w in q for w in gis_words):
             selected.append("gis")
@@ -326,7 +344,6 @@ class Pipeline:
             selected.append("kb")
         if "web" in enabled and not selected:
             selected.append("web")
-        # For research-like prompts, combine KB + web by default.
         if len(query) > 80:
             if "kb" in enabled and "kb" not in selected:
                 selected.append("kb")
@@ -346,10 +363,10 @@ class Pipeline:
         if not kb_ids:
             return [{"source": "Open WebUI KB", "content": "No knowledge bases configured or visible to the current user."}]
 
-        async def one(kb_id: str):
-            return await self._search_knowledge_base(token, kb_id, query)
-
-        batches = await asyncio.gather(*(one(kb) for kb in kb_ids), return_exceptions=True)
+        batches = await asyncio.gather(
+            *(self._search_knowledge_base(token, kb_id, query) for kb_id in kb_ids),
+            return_exceptions=True,
+        )
         results: List[Dict[str, Any]] = []
         for kb_id, item in zip(kb_ids, batches):
             if isinstance(item, Exception):
@@ -369,6 +386,7 @@ class Pipeline:
         return ids
 
     async def _search_knowledge_base(self, token: str, kb_id: str, query: str) -> List[Dict[str, Any]]:
+        # Try both known OWUI retrieval shapes; exact endpoint can vary by OWUI version.
         payloads = [
             ("/api/v1/retrieval/query/collection", {"collection_names": [kb_id], "query": query, "k": self.valves.KB_TOP_K}),
             ("/api/v1/retrieval/query/doc", {"collection_name": kb_id, "query": query, "k": self.valves.KB_TOP_K}),
@@ -406,7 +424,6 @@ class Pipeline:
                 chunks.append({"content": text, "metadata": metadata or {}, "score": score})
 
         if isinstance(data, dict):
-            # Common OWUI shapes have documents/metadatas/distances as parallel arrays.
             docs = data.get("documents") or data.get("docs") or data.get("results") or data.get("data")
             metas = data.get("metadatas") or []
             scores = data.get("distances") or data.get("scores") or []
@@ -466,7 +483,7 @@ class Pipeline:
                 url = item.get("url") or item.get("link") or item.get("source") or ""
                 title = item.get("title") or item.get("name") or url or "web result"
                 content = item.get("content") or item.get("snippet") or item.get("text") or item.get("description") or self._short_json(item)
-                key = url or title + content[:80]
+                key = url or title + str(content)[:80]
                 if key in seen:
                     continue
                 seen.add(key)
@@ -494,8 +511,6 @@ class Pipeline:
         await asyncio.gather(*(index_one(u) for u in urls if u), return_exceptions=True)
 
     async def _gis_research(self, query: str) -> List[Dict[str, Any]]:
-        # MVP: verify GIS connectivity and provide project/context data to synthesis.
-        # Replace/extend this with specific gis_* endpoint calls as the REST API contract is finalized.
         data = await self._gis_request("POST", self.valves.GIS_HEALTH_ENDPOINT, json_body={})
         prompt = (
             "You are a GIS research agent. Summarize whether the GIS API response is relevant "
@@ -590,7 +605,6 @@ class Pipeline:
         msg = choice.get("message") or {}
         content = msg.get("content")
         if content is None:
-            # Some reasoning models may return null content in probes or tool-call flows.
             content = msg.get("reasoning_content") or choice.get("text") or ""
         return str(content)
 
@@ -632,7 +646,9 @@ class Pipeline:
         if not event_emitter:
             return
         try:
-            await event_emitter({"type": "status", "data": {"description": description, "done": done}})
+            maybe = event_emitter({"type": "status", "data": {"description": description, "done": done}})
+            if hasattr(maybe, "__await__"):
+                await maybe
         except Exception as exc:
             print(f"[pipeline] event emit failed: {exc}")
 
@@ -648,7 +664,6 @@ class Pipeline:
             if m.get("role") == "user":
                 content = m.get("content", "")
                 if isinstance(content, list):
-                    # Basic support for multimodal OpenAI content arrays.
                     parts = []
                     for part in content:
                         if isinstance(part, dict) and part.get("type") == "text":
