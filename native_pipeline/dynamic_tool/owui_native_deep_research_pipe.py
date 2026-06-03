@@ -1,11 +1,16 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.1.2-builtin-knowledge-tools
+version: 0.1.3-text-toolcall-guard
 license: MIT
 required_open_webui_version: 0.7.0
 requirements: pydantic>=2.0.0, httpx>=0.27.0
 
 Native Open WebUI Pipe that runs a pure native function-calling tool loop.
+
+v0.1.3 changes:
+- Detects XML/textual <tool_call> blocks emitted during final-answer mode and executes them as real tool calls instead of leaking them to the user.
+- Strengthens final-answer prompts to forbid pseudo-tool-call markup.
+- If the model still emits pseudo-tool-call text after retry, strips it from the final answer and explains the limitation.
 
 v0.1.2 changes:
 - Makes builtin Open WebUI knowledge tools the primary knowledge-search mechanism.
@@ -161,6 +166,18 @@ class Pipe:
         LLM_TEMPERATURE: float = Field(default=0.15)
         LLM_MAX_TOKENS: int = Field(default=2048)
         FINAL_MAX_TOKENS: int = Field(default=2048, description="Max tokens for the final no-tools answer.")
+        HANDLE_TEXTUAL_TOOL_CALLS_IN_FINAL: bool = Field(
+            default=True,
+            description="If the model emits <tool_call>...</tool_call> text in final mode, execute it as a real tool call and retry final synthesis.",
+        )
+        MAX_TEXTUAL_TOOL_CALL_ROUNDS: int = Field(
+            default=2,
+            description="Maximum recovery rounds for textual/pseudo tool calls emitted as normal text.",
+        )
+        STRIP_TEXTUAL_TOOL_CALLS_IF_UNRESOLVED: bool = Field(
+            default=True,
+            description="If textual tool calls still appear after recovery, strip them before returning the answer.",
+        )
         TOOL_RESULT_MAX_CHARS: int = Field(default=12000, description="Max chars per tool result passed back to the LLM.")
         MAX_SAME_TOOL_SIGNATURE_CALLS: int = Field(default=1, description="Skip exact repeated tool calls after this many executions.")
         MAX_CONSECUTIVE_UNINFORMATIVE_ROUNDS: int = Field(default=1, description="Stop if tool rounds keep returning empty/low-value results.")
@@ -232,7 +249,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.1.2", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "builtin_knowledge_only": self.valves.BUILTIN_KNOWLEDGE_TOOLS_ONLY})
+        self._debug("initialized", {"version": "0.1.3", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "builtin_knowledge_only": self.valves.BUILTIN_KNOWLEDGE_TOOLS_ONLY})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -423,7 +440,7 @@ class Pipe:
                     {"role": "assistant", "content": ""},
                     {"role": "user", "content": "Provide your final answer now, based on the conversation and any tool results so far. Do not call tools. Put the final answer in message.content."},
                 ]
-                return self._sanitize_final_answer(await self._final_without_tools(final_messages))
+                return self._sanitize_final_answer(await self._final_without_tools(final_messages, tools_dict=tools_dict, extra_params=extra_params, event_emitter=event_emitter))
 
             if not isinstance(tool_calls, Sequence) or isinstance(tool_calls, (str, bytes)):
                 return f"Malformed model response: tool_calls is {type(tool_calls).__name__}. Content: {content}"
@@ -458,7 +475,7 @@ class Pipe:
                     "role": "user",
                     "content": "You attempted to repeat tool calls that were already executed. Stop using tools and provide a concise final answer from the evidence gathered so far.",
                 })
-                return self._sanitize_final_answer(await self._final_without_tools(current_messages))
+                return self._sanitize_final_answer(await self._final_without_tools(current_messages, tools_dict=tools_dict, extra_params=extra_params, event_emitter=event_emitter))
 
             current_messages.append({
                 "role": "assistant",
@@ -509,7 +526,7 @@ class Pipe:
                         "and avoid repeating words or phrases."
                     ),
                 })
-                return self._sanitize_final_answer(await self._final_without_tools(current_messages))
+                return self._sanitize_final_answer(await self._final_without_tools(current_messages, tools_dict=tools_dict, extra_params=extra_params, event_emitter=event_emitter))
 
             if consecutive_uninformative_rounds > max(0, self.valves.MAX_CONSECUTIVE_UNINFORMATIVE_ROUNDS):
                 await self._emit(event_emitter, "🛑 Tool results are not adding new information; generating final answer", done=False)
@@ -517,26 +534,172 @@ class Pipe:
                     "role": "user",
                     "content": "Tool results did not add useful evidence. Stop using tools and answer with what is known, including limitations.",
                 })
-                return self._sanitize_final_answer(await self._final_without_tools(current_messages))
+                return self._sanitize_final_answer(await self._final_without_tools(current_messages, tools_dict=tools_dict, extra_params=extra_params, event_emitter=event_emitter))
 
         await self._emit(event_emitter, f"⚠️ Max tool iterations reached ({self.valves.MAX_ITERATIONS}); generating final answer", done=False)
         current_messages.append({
             "role": "user",
             "content": "Maximum tool iterations reached. Provide the best final answer from the tool results so far. Do not call tools. Avoid repetition.",
         })
-        return self._sanitize_final_answer(await self._final_without_tools(current_messages))
+        return self._sanitize_final_answer(await self._final_without_tools(current_messages, tools_dict=tools_dict, extra_params=extra_params, event_emitter=event_emitter))
 
-    async def _final_without_tools(self, messages: list[dict[str, Any]]) -> str:
-        response = await self._external_chat_completion(messages=messages, tools_param=None, use_tools=False, max_tokens=self.valves.FINAL_MAX_TOKENS)
-        message = self._first_message_from_completion(response)
-        if isinstance(message, Mapping):
-            content = message.get("content") or ""
-            if content:
-                return content
-            reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
-            if reasoning:
+    async def _final_without_tools(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools_dict: Optional[dict[str, Any]] = None,
+        extra_params: Optional[dict[str, Any]] = None,
+        event_emitter: Optional[Callable[[dict], Any]] = None,
+    ) -> str:
+        """Ask the model for a final answer without exposing tools.
+
+        Some tool-tuned models, especially when they previously used tools, may still
+        emit textual pseudo tool calls such as:
+
+            <tool_call><function=query_knowledge_bases>...</function></tool_call>
+
+        because they want one more search step. In native OWUI Pipe mode that text
+        would otherwise leak to the user. We recover by parsing those pseudo calls,
+        executing them through the same OWUI tools, appending their results, and then
+        asking again for a final answer with stricter instructions.
+        """
+        working_messages = list(messages or [])
+        extra_params = extra_params or {}
+        tools_dict = tools_dict or {}
+        max_rounds = max(0, int(self.valves.MAX_TEXTUAL_TOOL_CALL_ROUNDS))
+
+        for textual_round in range(max_rounds + 1):
+            prompt = self._final_no_tool_prompt(textual_round)
+            request_messages = working_messages + [{"role": "user", "content": prompt}]
+            response = await self._external_chat_completion(
+                messages=request_messages,
+                tools_param=None,
+                use_tools=False,
+                max_tokens=self.valves.FINAL_MAX_TOKENS,
+            )
+            message = self._first_message_from_completion(response)
+            if not isinstance(message, Mapping):
                 return ""
+
+            content = message.get("content") or ""
+            reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
+            if not content and reasoning:
+                content = ""
+
+            textual_calls = self._extract_textual_tool_calls(content) if content else []
+            if (
+                textual_calls
+                and self.valves.HANDLE_TEXTUAL_TOOL_CALLS_IN_FINAL
+                and tools_dict
+                and textual_round < max_rounds
+            ):
+                callable_calls = [tc for tc in textual_calls if ((tc.get("function") or {}).get("name") in tools_dict)]
+                if callable_calls:
+                    await self._emit(
+                        event_emitter,
+                        f"🧰 Recovered textual tool call(s) from final answer: {', '.join(((tc.get('function') or {}).get('name') or 'unknown') for tc in callable_calls)}",
+                        done=False,
+                    )
+                    # Preserve any useful prose before the pseudo tool_call, but do not
+                    # keep the raw XML markup in the model context.
+                    stripped_content = self._strip_textual_tool_call_blocks(content).strip()
+                    if stripped_content:
+                        working_messages.append({"role": "assistant", "content": stripped_content})
+                    else:
+                        working_messages.append({"role": "assistant", "content": "I need one more tool result before finalizing."})
+
+                    for tool_call in callable_calls:
+                        result = await self._execute_tool_call(
+                            tool_call,
+                            tools_dict,
+                            {**extra_params, "__messages__": working_messages},
+                            event_emitter,
+                        )
+                        result_content = self._compact_tool_result_for_llm(result.get("content", ""))
+                        working_messages.append({
+                            "role": "tool",
+                            "tool_call_id": result["tool_call_id"],
+                            "content": result_content,
+                        })
+                    continue
+
+            if textual_calls and self.valves.STRIP_TEXTUAL_TOOL_CALLS_IF_UNRESOLVED:
+                cleaned = self._strip_textual_tool_call_blocks(content).strip()
+                if cleaned:
+                    return cleaned + "\n\n[Примечание: модель попыталась вывести служебный tool_call как текст; этот блок был удалён.]"
+                return "Не удалось сформировать финальный ответ: модель вывела служебный tool_call вместо текста ответа."
+
+            return content or ""
+
         return ""
+
+    def _final_no_tool_prompt(self, textual_round: int = 0) -> str:
+        base = (
+            "Provide the FINAL answer now, based only on the conversation and the tool results already present above. "
+            "Do not call any more tools. Do not propose another search step. "
+            "Do not output XML/JSON/tool markup. Never write <tool_call>, <function=...>, <parameter>, or any pseudo tool-call text. "
+            "Put only the final user-facing answer in natural language. "
+            "If the available evidence is incomplete, state the limitation explicitly and answer with what is known."
+        )
+        if textual_round:
+            base += " Previous attempt incorrectly produced a textual tool call. This time, write only the final answer."
+        return base
+
+    def _extract_textual_tool_calls(self, text: str) -> list[dict[str, Any]]:
+        if not isinstance(text, str) or "<tool_call" not in text:
+            return []
+        calls: list[dict[str, Any]] = []
+        blocks = re.findall(r"<tool_call[^>]*>(.*?)</tool_call>", text, flags=re.DOTALL | re.IGNORECASE)
+        for block in blocks:
+            m = re.search(r"<function=([^>]+)>(.*?)</function>", block, flags=re.DOTALL | re.IGNORECASE)
+            if not m:
+                m = re.search(r"<function[^>]*name=[\"']?([^\"'>\s]+)[\"']?[^>]*>(.*?)</function>", block, flags=re.DOTALL | re.IGNORECASE)
+            if not m:
+                continue
+            name = m.group(1).strip()
+            body = m.group(2) or ""
+            params: dict[str, Any] = {}
+            for pm in re.finditer(r"<parameter=([^>]+)>(.*?)</parameter>", body, flags=re.DOTALL | re.IGNORECASE):
+                key = pm.group(1).strip()
+                raw_value = (pm.group(2) or "").strip()
+                params[key] = self._coerce_textual_tool_value(raw_value)
+            for pm in re.finditer(r"<parameter[^>]*name=[\"']?([^\"'>\s]+)[\"']?[^>]*>(.*?)</parameter>", body, flags=re.DOTALL | re.IGNORECASE):
+                key = pm.group(1).strip()
+                raw_value = (pm.group(2) or "").strip()
+                params[key] = self._coerce_textual_tool_value(raw_value)
+            calls.append({
+                "id": str(uuid.uuid4()),
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(params, ensure_ascii=False)},
+            })
+        return calls
+
+    def _coerce_textual_tool_value(self, value: str) -> Any:
+        if not isinstance(value, str):
+            return value
+        v = value.strip()
+        if re.fullmatch(r"-?\d+", v):
+            try:
+                return int(v)
+            except Exception:
+                return v
+        if re.fullmatch(r"-?\d+\.\d+", v):
+            try:
+                return float(v)
+            except Exception:
+                return v
+        if v.lower() in {"true", "false"}:
+            return v.lower() == "true"
+        try:
+            parsed = json.loads(v)
+            return parsed
+        except Exception:
+            return v
+
+    def _strip_textual_tool_call_blocks(self, text: str) -> str:
+        if not isinstance(text, str):
+            return ""
+        return re.sub(r"<tool_call[^>]*>.*?</tool_call>", "", text, flags=re.DOTALL | re.IGNORECASE)
 
     async def _external_chat_completion(
         self,
@@ -891,6 +1054,9 @@ class Pipe:
 
     def _sanitize_final_answer(self, text: Any) -> str:
         text = self._stringify_tool_result(text)
+        if self.valves.STRIP_TEXTUAL_TOOL_CALLS_IF_UNRESOLVED and isinstance(text, str) and "<tool_call" in text:
+            stripped = self._strip_textual_tool_call_blocks(text).strip()
+            text = stripped or "Не удалось сформировать финальный ответ: модель вывела служебный tool_call вместо текста ответа."
         if not self.valves.REMOVE_PATHOLOGICAL_REPETITION or not text:
             return text
         # Cut off obvious consecutive repeated words, e.g. "эпидот-эпидот-эпидот...".
