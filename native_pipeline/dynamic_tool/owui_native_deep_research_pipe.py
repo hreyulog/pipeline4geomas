@@ -1,11 +1,16 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.0.8-native-tool-loop-only
+version: 0.1.0-external-llm-native-tool-loop
 license: MIT
 required_open_webui_version: 0.7.0
-requirements: pydantic>=2.0.0
+requirements: pydantic>=2.0.0, httpx>=0.27.0
 
 Native Open WebUI Pipe that runs a pure native function-calling tool loop.
+
+v0.1.0 changes:
+- Restores external OpenAI-compatible LLM configuration via LLM_BASE_URL / LLM_API_KEY / LLM_MODEL.
+- Keeps pure native tool loop and dynamic OWUI tool loading.
+- Does not use Open WebUI generate_chat_completion(), so it no longer fails with "Model not found" when the raw vLLM model is not registered as an OWUI model.
 
 v0.0.8 changes:
 - Removed the hardcoded KB-first / Web follow-up / GIS-only routing flow.
@@ -27,6 +32,8 @@ import re
 import time
 import traceback
 import uuid
+
+import httpx
 from collections.abc import Mapping, Sequence
 from typing import Any, Callable, Optional, Literal
 
@@ -116,10 +123,24 @@ class Pipe:
     class Valves(BaseModel):
         PIPE_NAME: str = Field(default="OWUI Native Deep Research")
 
-        # IMPORTANT: this should be a real model ID, not the Pipe model ID.
-        DEFAULT_MODEL: str = Field(
+        LLM_BASE_URL: str = Field(
+            default="http://127.0.0.1:11436/v1",
+            description="OpenAI-compatible LLM base URL, for example http://127.0.0.1:11436/v1.",
+        )
+        LLM_API_KEY: str = Field(
+            default="EMPTY",
+            description="API key for the OpenAI-compatible LLM endpoint. Use EMPTY for local vLLM without auth.",
+        )
+        LLM_MODEL: str = Field(
             default="Qwen/Qwen3.5-35B-A3B-GPTQ-Int4",
-            description="Underlying LLM model ID used by the native tool loop. Must support native function calling.",
+            description="Raw model name sent to the external /v1/chat/completions endpoint. Must support native function calling/tool calls.",
+        )
+        LLM_TIMEOUT_SECONDS: float = Field(default=180.0)
+
+        # Kept only for migration from v0.0.8. Not used by v0.1.0.
+        DEFAULT_MODEL: str = Field(
+            default="",
+            description="Deprecated in v0.1.0. Use LLM_MODEL instead.",
         )
         MAX_ITERATIONS: int = Field(default=8, description="Maximum native tool-call iterations.")
         LLM_TEMPERATURE: float = Field(default=0.2)
@@ -180,7 +201,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.0.8", "DEFAULT_MODEL": self.valves.DEFAULT_MODEL})
+        self._debug("initialized", {"version": "0.1.0", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -239,12 +260,20 @@ class Pipe:
             yield "Native tool loop error: __request__ is missing. This Pipe must run as a native Open WebUI Function/Pipe."
             return
 
-        model_id = self._resolve_model_id(body, metadata, __model__)
+        model_id = self.valves.LLM_MODEL.strip()
         if not model_id:
-            yield "Native tool loop error: no underlying model ID. Set DEFAULT_MODEL in Valves."
+            yield "Native tool loop error: no LLM_MODEL configured."
             return
 
-        model_payload = self._resolve_model_payload(__request__, model_id, __model__)
+        # For tool loading, Open WebUI utilities may want model metadata. We do not use
+        # Open WebUI's generate_chat_completion(), so the raw model does not need to be
+        # registered in request.app.state.MODELS.
+        model_payload = __model__ if isinstance(__model__, dict) else {}
+        await self._emit(
+            __event_emitter__,
+            f"🤖 LLM endpoint: {self.valves.LLM_BASE_URL.rstrip('/')} | model: {model_id}",
+            done=False,
+        )
 
         extra_params = {
             "__user__": __user__,
@@ -310,50 +339,32 @@ class Pipe:
         extra_params: dict[str, Any],
         event_emitter: Optional[Callable[[dict], Any]],
     ) -> str:
-        from open_webui.utils.chat import generate_chat_completion
+        """Run an OpenAI-compatible native tool loop against LLM_BASE_URL.
 
-        user_obj = self._normalize_user_for_openwebui(user)
+        This intentionally does NOT call Open WebUI's generate_chat_completion(),
+        because that path requires the underlying model to be registered in OWUI
+        and caused "Model not found" for raw vLLM model names.
+        """
         current_messages = self._build_agent_messages(messages)
         tools_param = self._build_openai_tools_param(tools_dict)
+
+        # Direct tool servers can contribute system prompts; append them before
+        # sending to the external OpenAI-compatible endpoint.
+        wrapped = self._append_direct_tool_server_prompts({"messages": current_messages}, extra_params)
+        current_messages = wrapped.get("messages", current_messages)
 
         for iteration in range(1, max(1, self.valves.MAX_ITERATIONS) + 1):
             await self._emit(event_emitter, f"🔁 Tool loop iteration {iteration}/{self.valves.MAX_ITERATIONS}", done=False)
 
-            form_data: dict[str, Any] = {
-                "model": model_id,
-                "messages": current_messages,
-                "stream": False,
-                "temperature": self.valves.LLM_TEMPERATURE,
-                "max_tokens": self.valves.LLM_MAX_TOKENS,
-                "metadata": {
-                    "task": "native_tool_loop_pipe",
-                    "iteration": iteration,
-                    "filter_ids": (extra_params.get("__metadata__") or {}).get("filter_ids", []),
-                },
-            }
-            if tools_param:
-                form_data["tools"] = tools_param
+            response = await self._external_chat_completion(
+                messages=current_messages,
+                tools_param=tools_param,
+                use_tools=bool(tools_param),
+            )
 
-            form_data = await self._apply_inlet_filters_if_enabled(request, model_id, form_data, extra_params)
-            form_data = self._append_direct_tool_server_prompts(form_data, extra_params)
-
-            response = await maybe_await(generate_chat_completion(
-                request=request,
-                form_data=form_data,
-                user=user_obj,
-                bypass_filter=True,
-            ))
-            err = format_chat_completion_error(response)
-            if err:
-                return err
-
-            choices = response.get("choices") or []
-            if not choices:
-                return "No response from model."
-            choice = choices[0] or {}
-            message = choice.get("message") or {}
+            message = self._first_message_from_completion(response)
             if not isinstance(message, Mapping):
-                return f"Malformed model response: message is {type(message).__name__}."
+                return f"Malformed model response from external LLM: {truncate_text(response, 1200)}"
 
             content = message.get("content") or ""
             tool_calls = message.get("tool_calls") or []
@@ -361,12 +372,13 @@ class Pipe:
             if not tool_calls:
                 if content:
                     return content
-                # Qwen/reasoning-model fallback: if content is empty but reasoning exists, ask for final answer without tools.
+                reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
+                self._debug("no_tool_calls_empty_content", {"reasoning_preview": truncate_text(reasoning, 500)})
                 final_messages = current_messages + [
                     {"role": "assistant", "content": ""},
-                    {"role": "user", "content": "Provide your final answer now, based on the conversation and any tool results so far. Do not call tools."},
+                    {"role": "user", "content": "Provide your final answer now, based on the conversation and any tool results so far. Do not call tools. Put the final answer in message.content."},
                 ]
-                return await self._final_without_tools(request, user_obj, model_id, final_messages, extra_params)
+                return await self._final_without_tools(final_messages)
 
             if not isinstance(tool_calls, Sequence) or isinstance(tool_calls, (str, bytes)):
                 return f"Malformed model response: tool_calls is {type(tool_calls).__name__}. Content: {content}"
@@ -397,28 +409,72 @@ class Pipe:
             "role": "user",
             "content": "Maximum tool iterations reached. Provide the best final answer from the tool results so far. Do not call tools.",
         })
-        return await self._final_without_tools(request, user_obj, model_id, current_messages, extra_params)
+        return await self._final_without_tools(current_messages)
 
-    async def _final_without_tools(self, request: Any, user_obj: Any, model_id: str, messages: list[dict[str, Any]], extra_params: dict[str, Any]) -> str:
-        from open_webui.utils.chat import generate_chat_completion
-        form_data = {
-            "model": model_id,
+    async def _final_without_tools(self, messages: list[dict[str, Any]]) -> str:
+        response = await self._external_chat_completion(messages=messages, tools_param=None, use_tools=False)
+        message = self._first_message_from_completion(response)
+        if isinstance(message, Mapping):
+            content = message.get("content") or ""
+            if content:
+                return content
+            reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
+            if reasoning:
+                return ""
+        return ""
+
+    async def _external_chat_completion(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools_param: Optional[list[dict[str, Any]]] = None,
+        use_tools: bool = True,
+    ) -> dict[str, Any]:
+        base_url = (self.valves.LLM_BASE_URL or "").strip().rstrip("/")
+        if not base_url:
+            raise RuntimeError("LLM_BASE_URL is empty")
+        url = f"{base_url}/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        api_key = (self.valves.LLM_API_KEY or "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        payload: dict[str, Any] = {
+            "model": self.valves.LLM_MODEL.strip(),
             "messages": messages,
             "stream": False,
             "temperature": self.valves.LLM_TEMPERATURE,
             "max_tokens": self.valves.LLM_MAX_TOKENS,
-            "metadata": {"task": "native_tool_loop_final", "filter_ids": (extra_params.get("__metadata__") or {}).get("filter_ids", [])},
         }
-        form_data = await self._apply_inlet_filters_if_enabled(request, model_id, form_data, extra_params)
-        form_data = self._append_direct_tool_server_prompts(form_data, extra_params)
-        response = await maybe_await(generate_chat_completion(request=request, form_data=form_data, user=user_obj, bypass_filter=True))
-        err = format_chat_completion_error(response)
-        if err:
-            return err
-        try:
-            return (((response.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
-        except Exception:
-            return str(response)
+        if use_tools and tools_param:
+            payload["tools"] = tools_param
+            payload["tool_choice"] = "auto"
+
+        self._debug("external_llm_request", {
+            "url": url,
+            "model": payload.get("model"),
+            "tools_count": len(tools_param or []) if use_tools else 0,
+            "messages_count": len(messages),
+        })
+        async with httpx.AsyncClient(timeout=self.valves.LLM_TIMEOUT_SECONDS) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            text = resp.text
+            if resp.status_code >= 400:
+                raise RuntimeError(f"LLM HTTP {resp.status_code}: {truncate_text(text, 1200)}")
+            try:
+                return resp.json()
+            except Exception as exc:
+                raise RuntimeError(f"LLM returned non-JSON response: {truncate_text(text, 1200)}") from exc
+
+    def _first_message_from_completion(self, response: dict[str, Any]) -> dict[str, Any]:
+        choices = response.get("choices") or []
+        if not choices:
+            return {}
+        choice = choices[0] or {}
+        message = choice.get("message") or {}
+        if isinstance(message, dict):
+            return message
+        return {}
 
     def _build_agent_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         cleaned: list[dict[str, Any]] = []
