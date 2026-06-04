@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research
-version: 0.1.9-streaming-no-chinese
+version: 0.2.0-all-tools-visible
 license: MIT
 requirements: pydantic>=2.0.0, httpx>=0.27.0
 
@@ -129,27 +129,18 @@ class Pipe:
         MIN_DOMAIN_KEYWORD_HITS: int = Field(default=2)
 
         # Open WebUI tools.
-        ENABLE_REGULAR_TOOLS: bool = Field(default=True)
-        AVAILABLE_TOOL_IDS: str = Field(default="")
-        EXCLUDED_TOOL_IDS: str = Field(default="")
-        ENABLE_BUILTIN_TOOLS: bool = Field(default=True)
-        BUILTIN_KNOWLEDGE_TOOLS_ONLY: bool = Field(default=True)
-        IGNORE_ATTACHED_CHAT_FILES: bool = Field(default=True)
-        ENABLE_DIRECT_TOOL_SERVERS: bool = Field(default=False)
-
-        ENABLE_KNOWLEDGE_TOOLS: bool = Field(default=True)
-        ENABLE_WEB_TOOLS: bool = Field(default=False)
-        ENABLE_TIME_TOOLS: bool = Field(default=False)
-        ENABLE_MEMORY_TOOLS: bool = Field(default=False)
-        ENABLE_NOTES_TOOLS: bool = Field(default=False)
-        ENABLE_CHAT_TOOLS: bool = Field(default=False)
-        ENABLE_CHANNELS_TOOLS: bool = Field(default=False)
-        ENABLE_CODE_INTERPRETER_TOOLS: bool = Field(default=False)
-        ENABLE_SKILLS_TOOLS: bool = Field(default=False)
-        ENABLE_CALENDAR_TOOLS: bool = Field(default=False)
-        ENABLE_TASK_TOOLS: bool = Field(default=False)
-        ENABLE_AUTOMATION_TOOLS: bool = Field(default=False)
-        ENABLE_IMAGE_TOOLS: bool = Field(default=False)
+        # No per-category ENABLE_*_TOOLS flags: every builtin tool returned by
+        # Open WebUI get_builtin_tools() is exposed to the model. Regular tools
+        # are loaded from the current chat/model metadata['tool_ids']; set
+        # AVAILABLE_TOOL_IDS only if you want to override that list manually.
+        AVAILABLE_TOOL_IDS: str = Field(
+            default="",
+            description="Optional comma-separated regular tool IDs. Empty means use all UI/model-selected regular tools from metadata['tool_ids'].",
+        )
+        IGNORE_ATTACHED_CHAT_FILES: bool = Field(
+            default=True,
+            description="Do not pass chat-attached files/Knowledge as RAG context; agent should use tools instead.",
+        )
 
         # GIS/ArcGIS MCP prompt support. Regular tools are enabled so OWUI-selected GIS tools can load.
         ENABLE_GIS_TOOL_PROMPT: bool = Field(default=True)
@@ -197,7 +188,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.1.9", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.2.0", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "tool_visibility": "all_loaded_tools"})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -281,8 +272,7 @@ class Pipe:
             f"🧰 Available OWUI tools: {len(tool_names)}" + (f" ({', '.join(tool_names[:8])}{'…' if len(tool_names) > 8 else ''})" if tool_names else ""),
             done=False,
         )
-        if self.valves.BUILTIN_KNOWLEDGE_TOOLS_ONLY:
-            await self._emit(__event_emitter__, "📚 Knowledge mode: builtin knowledge tools only; chat attachments are ignored", done=False)
+        await self._emit(__event_emitter__, "🧰 Tool visibility: all loaded OWUI builtin tools + UI-selected regular tools are exposed", done=False)
 
         gis_prompt = self._build_gis_tool_prompt(tool_names)
         extra_params["__gis_tool_prompt__"] = gis_prompt
@@ -653,37 +643,30 @@ class Pipe:
             await self._emit(event_emitter, f"⚠️ Could not import OWUI tool loaders: {exc}", done=False)
             return {}
 
-        if self.valves.ENABLE_REGULAR_TOOLS:
-            ids = [x.strip() for x in self.valves.AVAILABLE_TOOL_IDS.split(",") if x.strip()]
-            if not ids and isinstance(metadata.get("tool_ids"), list):
-                ids = [str(x) for x in metadata.get("tool_ids", [])]
-            excluded = {x.strip() for x in self.valves.EXCLUDED_TOOL_IDS.split(",") if x.strip()}
-            if self_tool_id:
-                excluded.add(self_tool_id)
-            ids = [x for x in ids if x not in excluded and not x.startswith("builtin:")]
-            if ids:
-                try:
-                    loaded = await self._maybe_await(get_tools(request=request, tool_ids=ids, user=self._user_obj(user), extra_params=extra_params))
-                    if isinstance(loaded, dict):
-                        tools.update(loaded)
-                except Exception as exc:
-                    await self._emit(event_emitter, f"⚠️ Could not load regular tools: {exc}", done=False)
-
-        if self.valves.ENABLE_BUILTIN_TOOLS:
+        # Regular tools: load every tool selected in the chat/model metadata.
+        # AVAILABLE_TOOL_IDS is only a manual override for debugging.
+        ids = [x.strip() for x in self.valves.AVAILABLE_TOOL_IDS.split(",") if x.strip()]
+        if not ids and isinstance(metadata.get("tool_ids"), list):
+            ids = [str(x) for x in metadata.get("tool_ids", [])]
+        if self_tool_id:
+            ids = [x for x in ids if x != self_tool_id]
+        ids = [x for x in ids if not str(x).startswith("builtin:")]
+        if ids:
             try:
-                features = metadata.get("features", {}) if isinstance(metadata, dict) else {}
-                loaded = await self._maybe_await(get_builtin_tools(request=request, extra_params=extra_params, features=features, model=model or {}))
-                disabled = self._disabled_builtin_names()
-                knowledge_names = BUILTIN_TOOL_CATEGORIES["knowledge"]
+                loaded = await self._maybe_await(get_tools(request=request, tool_ids=ids, user=self._user_obj(user), extra_params=extra_params))
                 if isinstance(loaded, dict):
-                    for name, tool in loaded.items():
-                        if self.valves.BUILTIN_KNOWLEDGE_TOOLS_ONLY and name not in knowledge_names:
-                            continue
-                        if name in disabled:
-                            continue
-                        tools[name] = tool
+                    tools.update(loaded)
             except Exception as exc:
-                await self._emit(event_emitter, f"⚠️ Could not load builtin tools: {exc}", done=False)
+                await self._emit(event_emitter, f"⚠️ Could not load regular tools: {exc}", done=False)
+
+        # Builtin tools: expose everything Open WebUI returns. No category flags.
+        try:
+            features = metadata.get("features", {}) if isinstance(metadata, dict) else {}
+            loaded = await self._maybe_await(get_builtin_tools(request=request, extra_params=extra_params, features=features, model=model or {}))
+            if isinstance(loaded, dict):
+                tools.update(loaded)
+        except Exception as exc:
+            await self._emit(event_emitter, f"⚠️ Could not load builtin tools: {exc}", done=False)
         return tools
 
     async def _execute_tool_call(self, tool_call: dict[str, Any], tools_dict: dict[str, Any], extra_params: dict[str, Any], event_emitter) -> dict[str, str]:
@@ -964,26 +947,8 @@ class Pipe:
         return str(tool_name or "") in {"list_knowledge", "list_knowledge_bases", "search_knowledge_bases", "query_knowledge_bases"}
 
     def _disabled_builtin_names(self) -> set[str]:
-        disabled = set()
-        flags = {
-            "time": self.valves.ENABLE_TIME_TOOLS,
-            "web": self.valves.ENABLE_WEB_TOOLS,
-            "knowledge": self.valves.ENABLE_KNOWLEDGE_TOOLS,
-            "chat": self.valves.ENABLE_CHAT_TOOLS,
-            "memory": self.valves.ENABLE_MEMORY_TOOLS,
-            "notes": self.valves.ENABLE_NOTES_TOOLS,
-            "channels": self.valves.ENABLE_CHANNELS_TOOLS,
-            "code_interpreter": self.valves.ENABLE_CODE_INTERPRETER_TOOLS,
-            "skills": self.valves.ENABLE_SKILLS_TOOLS,
-            "calendar": self.valves.ENABLE_CALENDAR_TOOLS,
-            "tasks": self.valves.ENABLE_TASK_TOOLS,
-            "automations": self.valves.ENABLE_AUTOMATION_TOOLS,
-            "image": self.valves.ENABLE_IMAGE_TOOLS,
-        }
-        for cat, enabled in flags.items():
-            if not enabled:
-                disabled |= BUILTIN_TOOL_CATEGORIES.get(cat, set())
-        return disabled
+        # Kept for backward compatibility; v0.2.0 exposes all builtin tools.
+        return set()
 
     def _strip_tool_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         cleaned = []
