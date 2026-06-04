@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.3.0-hybrid-native-rest-agents
+version: 0.3.1-output-cleanup
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe version. Do not upload the mixin patch by itself.
@@ -72,7 +72,7 @@ class Pipe:
                 "Do not stop at project metadata if the user asks for geospatial interpretation.\n"
                 "When you need a tool, use native tool calls only. Never print <tool_call> blocks in the final answer.\n"
                 "A v0.0.6-compatible REST preflight may provide KB/Web/GIS evidence before the native loop. Treat it as current tool evidence. "
-                "Do not use notes, memory, tasks, automations, calendar, or image tools unless the user explicitly asks for those capabilities; for research prefer knowledge, web, and GIS tools. If citation numbers are provided, cite factual claims inline with [1], [2]. If evidence is incomplete or a tool is unavailable, say so explicitly. Answer in the user's language."
+                "Do not use notes, memory, tasks, automations, calendar, or image tools unless the user explicitly asks for those capabilities; for research prefer knowledge, web, and GIS tools. If citation numbers are provided, cite factual claims inline with [1], [2], using only the provided citation numbers. If evidence is incomplete or a tool is unavailable, say so explicitly. Answer in the user's language."
             ),
             # Tool loop guardrails
             "MAX_SAME_TOOL_SIGNATURE_CALLS": 1,
@@ -105,7 +105,10 @@ class Pipe:
             "COLLECT_TOOL_SOURCES": True,
             "EMIT_OPENWEBUI_CITATION_EVENTS": True,
             "USE_INLINE_NUMERIC_CITATIONS": True,
-            "SOURCE_MAX_ITEMS": 8,
+            "SOURCE_MAX_ITEMS": 6,
+            "SOURCE_MIN_SNIPPET_CHARS": 40,
+            "MCP_EMIT_FAILURE_STATUS": False,
+            "MCP_SKIP_REST_404_STATUS": True,
         }
 
         def __getattr__(self, name: str) -> Any:
@@ -118,7 +121,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.3.0", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.3.1", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -571,8 +574,15 @@ class Pipe:
                         await self._emit(event_emitter, f"🧩 MCP tools discovered from {base_url}: {len(discovered)}", done=False)
                     break
             except Exception as exc:
-                self._debug("mcp:discover_failed", {"base_url": base_url, "error": f"{type(exc).__name__}: {exc}"})
-                if getattr(self.valves, "MCP_SHOW_STATUS", True):
+                err = f"{type(exc).__name__}: {exc}"
+                self._debug("mcp:discover_failed", {"base_url": base_url, "error": err})
+                # In this deployment the ArcGIS service is often REST api_server,
+                # not MCP. A 404 from /mcp/tools/list is expected and should not
+                # clutter the user-visible progress every run. Keep it in debug.
+                should_emit = bool(getattr(self.valves, "MCP_EMIT_FAILURE_STATUS", False))
+                if getattr(self.valves, "MCP_SKIP_REST_404_STATUS", True) and "MCP HTTP 404" in err:
+                    should_emit = False
+                if should_emit and getattr(self.valves, "MCP_SHOW_STATUS", True):
                     await self._emit(event_emitter, f"⚠️ MCP discovery failed at {base_url}: {type(exc).__name__}: {truncate_text(exc, 180)}", done=False)
         return out
 
@@ -910,30 +920,92 @@ class Pipe:
             return None
         return {"tool": tool_name, "title": truncate_text(title, 140), "url": url, "snippet": truncate_text(snippet, 300), "query": query}
 
+    def _source_snippet_is_useful(self, snippet: Any) -> bool:
+        text = re.sub(r"\s+", " ", str(snippet or "")).strip()
+        if not text:
+            return False
+        if text in {"[]", "{}", "null", "None"}:
+            return False
+        if text.startswith("[") and text.endswith("]") and len(text) <= 10:
+            return False
+        # A filename alone is not a citation; it is metadata, not evidence.
+        if len(text) < int(getattr(self.valves, "SOURCE_MIN_SNIPPET_CHARS", 40)):
+            return False
+        return True
+
+    def _source_is_title_only(self, src: dict[str, Any]) -> bool:
+        title = str(src.get("title") or "").strip()
+        snippet = str(src.get("snippet") or "").strip()
+        if not snippet:
+            return True
+        return re.sub(r"\s+", " ", title).lower() == re.sub(r"\s+", " ", snippet).lower()
+
+    def _source_is_metadata_only(self, src: dict[str, Any]) -> bool:
+        tool = str(src.get("tool", "")).lower()
+        return "knowledge_bases" in tool or "list_knowledge" in tool or "search_knowledge_bases" in tool
+
+    def _source_quality_rank(self, src: dict[str, Any]) -> tuple[int, str]:
+        tool = str(src.get("tool", "")).lower()
+        title = str(src.get("title") or "")
+        # Prefer actual document chunks over search/list metadata.
+        if "rest_kb_agent" in tool or "query_knowledge_files" in tool or "view_knowledge" in tool or "view_file" in tool:
+            rank = 0
+        elif "web" in tool or "fetch" in tool or str(src.get("url") or ""):
+            rank = 1
+        elif any(x in tool for x in ["gis", "arcgis", "layer", "project"]):
+            rank = 2
+        elif "search_knowledge_files" in tool:
+            rank = 3
+        elif self._source_is_metadata_only(src):
+            rank = 5
+        else:
+            rank = 4
+        return (rank, title)
+
     def _prepare_sources(self, sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        seen = set(); out = []
-        # Prefer file/content sources over knowledge-base metadata.
-        def is_metadata(src):
-            t = str(src.get("tool", "")).lower()
-            return "knowledge_bases" in t or "list_knowledge" in t
-        has_content = any(not is_metadata(s) for s in sources)
-        for s in sources:
-            if has_content and is_metadata(s):
+        cleaned: list[dict[str, Any]] = []
+        for src in sources or []:
+            if not isinstance(src, dict):
                 continue
-            key = (s.get("url") or "", s.get("title") or "", s.get("snippet") or "")
+            snippet = src.get("snippet") or ""
+            # Drop empty search results like [] and title-only pseudo sources.
+            if not self._source_snippet_is_useful(snippet):
+                continue
+            if self._source_is_title_only(src):
+                continue
+            cleaned.append(src)
+
+        # If we have any real content source, do not show KB database metadata.
+        has_content = any(not self._source_is_metadata_only(s) for s in cleaned)
+        if has_content:
+            cleaned = [s for s in cleaned if not self._source_is_metadata_only(s)]
+
+        # Sort before dedupe so better-quality duplicates survive.
+        cleaned = sorted(cleaned, key=self._source_quality_rank)
+
+        seen = set()
+        out: list[dict[str, Any]] = []
+        for s in cleaned:
+            title_norm = re.sub(r"\s+", " ", str(s.get("title") or "")).strip().lower()
+            snippet_norm = re.sub(r"\s+", " ", str(s.get("snippet") or "")).strip().lower()
+            url_norm = str(s.get("url") or "").strip().lower()
+            # Dedupe near-identical chunks from the same document. The current
+            # output had two almost identical geophysics citations from the same file.
+            key = (url_norm, title_norm, snippet_norm[:220])
             if key in seen:
                 continue
             seen.add(key)
-            s2 = dict(s); s2["ref_id"] = len(out) + 1
+            s2 = dict(s)
+            s2["ref_id"] = len(out) + 1
             out.append(s2)
-            if len(out) >= getattr(self.valves, "SOURCE_MAX_ITEMS", 8):
+            if len(out) >= int(getattr(self.valves, "SOURCE_MAX_ITEMS", 6)):
                 break
         return out
 
     def _inject_citation_context(self, messages: list[dict[str, Any]], sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not sources:
             return messages
-        lines = ["Use these citation numbers for inline citations. Do not create a Sources section."]
+        lines = ["Use these citation numbers for inline citations. Cite only claims supported by the snippets below. Do not create a Sources section."]
         for s in sources:
             line = f"[{s['ref_id']}] {s.get('title','Source')}"
             if s.get("snippet"):
@@ -962,12 +1034,12 @@ class Pipe:
     # ------------------------- LLM calls -------------------------
 
     async def _final_without_tools(self, messages: list[dict[str, Any]]) -> str:
-        prompt = "Provide the final answer now. Do not call tools and do not output tool markup. If citation numbers are provided, cite factual claims inline with [1], [2]."
+        prompt = "Provide the final answer now. Do not call tools and do not output tool markup. If citation numbers are provided, cite factual claims inline with [1], [2], using only the provided citation numbers."
         response = await self._external_chat_completion(messages=[*messages, {"role": "user", "content": prompt}], tools_param=None, use_tools=False, max_tokens=getattr(self.valves, "FINAL_MAX_TOKENS", 2048))
         return str(self._first_message_from_completion(response).get("content") or "")
 
     async def _final_without_tools_stream(self, messages: list[dict[str, Any]]):
-        prompt = "Provide the final answer now. Do not call tools and do not output tool markup. If citation numbers are provided, cite factual claims inline with [1], [2]."
+        prompt = "Provide the final answer now. Do not call tools and do not output tool markup. If citation numbers are provided, cite factual claims inline with [1], [2], using only the provided citation numbers."
         async for token in self._external_chat_completion_stream(messages=[*messages, {"role": "user", "content": prompt}], tools_param=None, use_tools=False, max_tokens=getattr(self.valves, "FINAL_MAX_TOKENS", 2048)):
             yield token
 
