@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research
-version: 0.2.2-numbered-citations
+version: 0.2.4-simplified-config
 license: MIT
 requirements: pydantic>=2.0.0, httpx>=0.27.0
 
@@ -12,7 +12,8 @@ Design:
 - GIS/ArcGIS tools get an additional prompt based on arcgis_mcp workflow.
 - Search/query tool status shows the exact query/args used.
 - Weak/generic tool queries are replaced with the formulated standalone/HyDE query.
-- Tool results are scanned for source/citation metadata and deterministic numbered references are appended.
+- Tool results are scanned for source/citation metadata and emitted as Open WebUI citation events.
+- By default, the assistant no longer appends a visible Markdown Источники/Sources section.
 - Final synthesis is instructed to use inline numeric citations like [1], [2].
 - Optionally emits Open WebUI citation events in addition to Markdown references.
 """
@@ -24,7 +25,7 @@ import re
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, ClassVar
 
 import httpx
 from pydantic import BaseModel, Field
@@ -63,116 +64,93 @@ def truncate_text(value: Any, limit: int = 400) -> str:
 
 class Pipe:
     class Valves(BaseModel):
-        # External OpenAI-compatible LLM. This avoids OWUI "Model not found" for raw vLLM model names.
-        LLM_BASE_URL: str = Field(default="http://127.0.0.1:11436/v1")
-        LLM_API_KEY: str = Field(default="EMPTY")
+        """User-facing configuration.
+
+        Keep this small. Everything else is an internal constant so the Open WebUI
+        Pipe settings page does not become a wall of rarely-used toggles.
+        """
+
+        # LLM endpoint
+        LLM_BASE_URL: str = Field(
+            default="http://127.0.0.1:11436/v1",
+            description="OpenAI-compatible LLM base URL, e.g. local vLLM /v1 endpoint.",
+        )
+        LLM_API_KEY: str = Field(default="EMPTY", description="API key for LLM endpoint; use EMPTY for local vLLM without auth.")
         LLM_MODEL: str = Field(default="Qwen/Qwen3.5-35B-A3B-GPTQ-Int4")
-        LLM_TIMEOUT_SECONDS: float = Field(default=180.0)
         LLM_TEMPERATURE: float = Field(default=0.15)
-        LLM_MAX_TOKENS: int = Field(default=2048)
-        FINAL_MAX_TOKENS: int = Field(default=2048)
-        STREAM_FINAL_ANSWER: bool = Field(default=True, description="Stream the final no-tools answer token by token after tool calls finish.")
-        STREAM_DIRECT_ANSWER: bool = Field(default=True, description="Stream direct/simple answers token by token.")
-        APPEND_TOOL_SOURCES: bool = Field(default=True, description="Append deterministic references extracted from tool results after final answer.")
-        USE_INLINE_NUMERIC_CITATIONS: bool = Field(
-            default=True,
-            description="Tell the final model answer to cite factual claims with inline numeric markers like [1], [2].",
-        )
-        EMIT_OPENWEBUI_CITATION_EVENTS: bool = Field(
-            default=True,
-            description="Also emit Open WebUI citation events. Rendering depends on the OWUI frontend/version.",
-        )
-        REFERENCES_HEADING: str = Field(default="## Источники")
-        SOURCE_MAX_ITEMS: int = Field(default=8)
-        SOURCE_SNIPPET_MAX_CHARS: int = Field(default=260)
-        SOURCE_TITLE_MAX_CHARS: int = Field(default=140)
-        SOURCE_DEDUP_BY_TITLE_URL: bool = Field(default=True)
-        SHOW_SOURCE_TOOL_DETAILS: bool = Field(default=False, description="Show tool/query details in the References section. Default false for cleaner output.")
-        DROP_KB_METADATA_REFERENCES_WHEN_FILE_SOURCES_EXIST: bool = Field(
-            default=True,
-            description="If file/chunk-level knowledge sources are present, do not list knowledge-base metadata results as references.",
-        )
-        QUERY_PLANNER_MAX_TOKENS: int = Field(default=768)
 
-        MAX_ITERATIONS: int = Field(default=5)
-        FORCE_FINAL_AFTER_INFORMATIVE_ROUND: bool = Field(default=True)
-        METADATA_ONLY_KNOWLEDGE_TOOLS_NOT_INFORMATIVE: bool = Field(
-            default=True,
-            description="Do not treat list/search/query_knowledge_bases metadata as sufficient evidence for final answer; require file/content retrieval.",
-        )
-        GUIDE_AFTER_KB_METADATA_ONLY: bool = Field(
-            default=True,
-            description="If only KB metadata was retrieved, inject an instruction to call query_knowledge_files/search_knowledge_files next.",
-        )
-        ANSWER_TOOL_INTROSPECTION_DETERMINISTICALLY: bool = Field(
-            default=True,
-            description="When the LLM request policy classifies the request as tool_introspection, answer from the loaded tool registry.",
-        )
-        USE_LLM_REQUEST_POLICY: bool = Field(
-            default=True,
-            description="Use a compact LLM JSON policy step for direct/tool_loop/tool_introspection and HyDE decisions instead of hardcoded keyword routing.",
-        )
-        REQUEST_POLICY_MAX_TOKENS: int = Field(default=384)
-        REQUEST_POLICY_FALLBACK_MODE: str = Field(
-            default="tool_loop",
-            description="Fallback mode if policy JSON parsing fails: direct, tool_loop, or tool_introspection. Default tool_loop is conservative for research assistants.",
-        )
-        MAX_SAME_TOOL_SIGNATURE_CALLS: int = Field(default=1)
-        MAX_CONSECUTIVE_UNINFORMATIVE_ROUNDS: int = Field(default=1)
-        MIN_INFORMATIVE_TOOL_CHARS: int = Field(default=200)
-        TOOL_RESULT_MAX_CHARS: int = Field(default=12000)
-
-        # Deprecated: retained for backwards compatibility. Main routing now uses USE_LLM_REQUEST_POLICY.
-        SIMPLE_QUERIES_USE_NORMAL_MODE: bool = Field(
-            default=False,
-            description="Deprecated. Main routing uses LLM request policy instead of keyword heuristics.",
-        )
-        ENABLE_QUERY_PLANNER: bool = Field(default=True)
-        HYDE_ONLY_FOR_COMPLEX_QUERIES: bool = Field(default=False, description="Deprecated. HyDE is controlled by LLM request policy.")
-        COMPLEX_QUERY_MIN_CHARS: int = Field(default=80)
-        USE_HYDE_IN_KNOWLEDGE_PROMPT: bool = Field(default=True)
-        FORCE_HYDE_IN_SEMANTIC_KNOWLEDGE_QUERIES: bool = Field(
-            default=True,
-            description="For query_knowledge_* tools, append HyDE text to the query argument.",
-        )
-        SHOW_FORMULATED_QUERY_IN_STATUS: bool = Field(default=True)
-        SHOW_HYDE_IN_STATUS: bool = Field(default=True)
-        SHOW_TOOL_QUERY_IN_STATUS: bool = Field(default=True)
-        TOOL_QUERY_STATUS_MAX_CHARS: int = Field(default=280)
-
-        # Rewrite weak tool arguments.
-        REWRITE_EMPTY_TOOL_QUERIES: bool = Field(default=True)
-        REWRITE_GENERIC_TOOL_QUERIES: bool = Field(default=True)
-        REWRITE_WEAK_TOOL_QUERIES: bool = Field(
-            default=True,
-            description="Rewrite too short / too broad search queries with pipeline-formulated query.",
-        )
-        WEAK_TOOL_QUERY_MIN_CHARS: int = Field(default=45)
-        MIN_DOMAIN_KEYWORD_HITS: int = Field(default=2)
-
-        # Open WebUI tools.
-        # No per-category ENABLE_*_TOOLS flags: every builtin tool returned by
-        # Open WebUI get_builtin_tools() is exposed to the model. Regular tools
-        # are loaded from the current chat/model metadata['tool_ids']; set
-        # AVAILABLE_TOOL_IDS only if you want to override that list manually.
-        AVAILABLE_TOOL_IDS: str = Field(
-            default="",
-            description="Optional comma-separated regular tool IDs. Empty means use all UI/model-selected regular tools from metadata['tool_ids'].",
-        )
+        # Agent behavior
+        MAX_ITERATIONS: int = Field(default=5, description="Maximum native tool-call iterations.")
+        STREAM_FINAL_ANSWER: bool = Field(default=True, description="Stream the final answer after tool calls finish.")
         IGNORE_ATTACHED_CHAT_FILES: bool = Field(
             default=True,
-            description="Do not pass chat-attached files/Knowledge as RAG context; agent should use tools instead.",
+            description="Ignore chat-attached Knowledge/files; use Open WebUI tools instead.",
         )
+        AVAILABLE_TOOL_IDS: str = Field(
+            default="",
+            description="Optional comma-separated regular tool IDs. Empty means use all UI/model-selected regular tools.",
+        )
+        DEBUG_PRINTS: bool = Field(default=True)
 
-        # GIS/ArcGIS MCP prompt support. Regular tools are enabled so OWUI-selected GIS tools can load.
-        ENABLE_GIS_TOOL_PROMPT: bool = Field(default=True)
-        GIS_TOOL_PROMPT_ONLY_WHEN_TOOLS_PRESENT: bool = Field(default=True)
-        GIS_TOOL_NAME_HINTS: str = Field(default="gis,arcgis,mcp,mcpgis,map,layer,project,datacube")
-        SHOW_GIS_PROMPT_STATUS: bool = Field(default=True)
-        GIS_TOOL_PROMPT: str = Field(
-            default=(
+        # Internal defaults hidden from the Pipe settings UI.
+        _INTERNAL_DEFAULTS: ClassVar[dict[str, Any]] = {
+            # LLM generation
+            "LLM_TIMEOUT_SECONDS": 180.0,
+            "LLM_MAX_TOKENS": 2048,
+            "FINAL_MAX_TOKENS": 2048,
+            "STREAM_DIRECT_ANSWER": True,
+
+            # Citations: use Open WebUI citation events; do not append Markdown Sources.
+            "APPEND_TOOL_SOURCES": False,
+            "USE_INLINE_NUMERIC_CITATIONS": True,
+            "EMIT_OPENWEBUI_CITATION_EVENTS": True,
+            "REFERENCES_HEADING": "## References",
+            "SOURCE_MAX_ITEMS": 8,
+            "SOURCE_SNIPPET_MAX_CHARS": 260,
+            "SOURCE_TITLE_MAX_CHARS": 140,
+            "SOURCE_DEDUP_BY_TITLE_URL": True,
+            "SHOW_SOURCE_TOOL_DETAILS": False,
+            "DROP_KB_METADATA_REFERENCES_WHEN_FILE_SOURCES_EXIST": True,
+
+            # Request policy and query planning
+            "USE_LLM_REQUEST_POLICY": True,
+            "REQUEST_POLICY_MAX_TOKENS": 384,
+            "REQUEST_POLICY_FALLBACK_MODE": "tool_loop",
+            "ENABLE_QUERY_PLANNER": True,
+            "QUERY_PLANNER_MAX_TOKENS": 768,
+            "USE_HYDE_IN_KNOWLEDGE_PROMPT": True,
+            "FORCE_HYDE_IN_SEMANTIC_KNOWLEDGE_QUERIES": True,
+            "SHOW_FORMULATED_QUERY_IN_STATUS": True,
+            "SHOW_HYDE_IN_STATUS": True,
+            "SHOW_TOOL_QUERY_IN_STATUS": True,
+            "TOOL_QUERY_STATUS_MAX_CHARS": 280,
+
+            # Tool-loop guardrails
+            "FORCE_FINAL_AFTER_INFORMATIVE_ROUND": True,
+            "MAX_SAME_TOOL_SIGNATURE_CALLS": 1,
+            "MAX_CONSECUTIVE_UNINFORMATIVE_ROUNDS": 1,
+            "MIN_INFORMATIVE_TOOL_CHARS": 200,
+            "TOOL_RESULT_MAX_CHARS": 12000,
+            "METADATA_ONLY_KNOWLEDGE_TOOLS_NOT_INFORMATIVE": True,
+            "GUIDE_AFTER_KB_METADATA_ONLY": True,
+            "ANSWER_TOOL_INTROSPECTION_DETERMINISTICALLY": True,
+            "REWRITE_EMPTY_TOOL_QUERIES": True,
+            "REWRITE_GENERIC_TOOL_QUERIES": True,
+            "REWRITE_WEAK_TOOL_QUERIES": True,
+            "WEAK_TOOL_QUERY_MIN_CHARS": 45,
+            "MIN_DOMAIN_KEYWORD_HITS": 2,
+            "REMOVE_PATHOLOGICAL_REPETITION": True,
+            "STRIP_TEXTUAL_TOOL_CALLS_IF_UNRESOLVED": True,
+
+            # GIS prompt support. Enabled automatically when GIS-like tools are loaded.
+            "ENABLE_GIS_TOOL_PROMPT": True,
+            "GIS_TOOL_PROMPT_ONLY_WHEN_TOOLS_PRESENT": True,
+            "GIS_TOOL_NAME_HINTS": "gis,arcgis,mcp,mcpgis,map,layer,project,datacube",
+            "SHOW_GIS_PROMPT_STATUS": True,
+            "GIS_TOOL_PROMPT": (
                 "You are also a GIS/ArcGIS research agent when GIS tools are available. "
-                "Use GIS tools according to the arcgis_mcp workflow: first identify relevant projects, then inspect project summaries, layers, attachments, and feature/attribute data before drawing conclusions.\n"
+                "Use GIS tools according to the arcgis_mcp workflow: first identify relevant projects, "
+                "then inspect project summaries, layers, attachments, and feature/attribute data before drawing conclusions.\n"
                 "Typical GIS workflow:\n"
                 "1. If the user names an area/object, find the closest project id/name. For Лекын-Талбейская, likely projects include LekynTalbey or lekyn_new_data if available.\n"
                 "2. Do not stop at list_projects/project metadata. Metadata only proves that a project exists; it is not enough for geological interpretation.\n"
@@ -181,16 +159,18 @@ class Pipe:
                 "5. For layer-level questions, query actual features/attributes/geometries when tools allow it. Report project_id, layer names, feature ids/attributes, CRS/extent, attachments, and limitations.\n"
                 "6. For geospatial conclusions, distinguish: project metadata, layer metadata, feature attributes, and interpreted evidence. Never treat metadata-only responses as full GIS analysis.\n"
                 "7. If GIS access is limited to summaries or metadata, say that clearly and recommend the next specific GIS tool call/layer to inspect."
-            )
-        )
+            ),
 
-        ENABLE_UI_STATUS_EVENTS: bool = Field(default=True)
-        DEBUG_PRINTS: bool = Field(default=True)
-        REMOVE_PATHOLOGICAL_REPETITION: bool = Field(default=True)
-        STRIP_TEXTUAL_TOOL_CALLS_IF_UNRESOLVED: bool = Field(default=True)
+            # UI/debug
+            "ENABLE_UI_STATUS_EVENTS": True,
 
-        SYSTEM_PROMPT: str = Field(
-            default=(
+            # Compatibility flags no longer exposed.
+            "SIMPLE_QUERIES_USE_NORMAL_MODE": False,
+            "HYDE_ONLY_FOR_COMPLEX_QUERIES": False,
+            "COMPLEX_QUERY_MIN_CHARS": 80,
+
+            # Main system prompt hidden from settings to reduce clutter.
+            "SYSTEM_PROMPT": (
                 "You are OWUI Native Deep Research, a tool-using research assistant inside Open WebUI.\n\n"
                 "For simple greetings, translations, rewrites, or general questions that do not require internal/external data, answer directly without tools.\n"
                 "For complex research requests, use available tools autonomously. If GIS/ArcGIS tools are available, follow the GIS/ArcGIS MCP prompt that may be provided below.\n"
@@ -199,18 +179,25 @@ class Pipe:
                 "When calling search/query tools, always pass an explicit domain query. Never call tools with vague instructions like 'search the database', 'поищи в базе', or only an object name if a better Search Plan is available.\n"
                 "If a Search Plan is provided, use its standalone_query, focused_queries, or HyDE text as the tool arguments.\n"
                 "When you need a tool, use native tool calls only. Never print XML, JSON, or text like <tool_call>, <function=...>, or tool_call blocks in the final answer.\n"
+                "Use inline numeric citations like [1], [2] after source-backed factual claims when references are provided. Do not write a Sources/References/Источники section; citations are emitted through OpenWebUI citation events.\n"
                 "Use current tool results and chat context for source-grounded claims. Distinguish current tool results from prior chat context.\n"
                 "If tool results are insufficient or access to knowledge bases appears limited, say so explicitly.\n"
                 "Answer in the same language as the user unless asked otherwise."
-            )
-        )
+            ),
+        }
+
+        def __getattr__(self, name: str) -> Any:
+            defaults = self.__class__._INTERNAL_DEFAULTS
+            if name in defaults:
+                return defaults[name]
+            raise AttributeError(name)
 
     def __init__(self):
         self.type = "pipe"
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.2.2", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "tool_visibility": "all_loaded_tools"})
+        self._debug("initialized", {"version": "0.2.4", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "tool_visibility": "all_loaded_tools"})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -645,7 +632,7 @@ class Pipe:
             "Do not call tools. Do not output XML/JSON/tool markup. Never write <tool_call>, <function=...>, or <parameter>. "
             "If evidence is incomplete, state the limitation. "
             "If a citation_map is present, cite factual claims inline with [1], [2], etc. "
-            "Do not create a final Sources/References section yourself; the application will append extracted references after your answer."
+            "Do not create a final Sources/References/Источники section yourself. The pipe emits Open WebUI citation events separately."
         )
         response = await self._external_chat_completion(messages=[*messages, {"role": "user", "content": prompt}], tools_param=None, use_tools=False, max_tokens=self.valves.FINAL_MAX_TOKENS)
         content = self._first_message_from_completion(response).get("content") or ""
@@ -914,7 +901,7 @@ class Pipe:
             return ""
         lines = [
             "<citation_map>",
-            "Use these reference numbers for inline citations in the final answer. Cite factual claims with [n]. Use only these numbers. Do not create a Sources/References section.",
+            "Use these reference numbers for inline citations in the final answer. Cite factual claims with [n]. Use only these numbers. Do not create a Sources/References/Источники section.",
         ]
         for src in sources:
             i = src.get("ref_id") or "?"
@@ -942,7 +929,7 @@ class Pipe:
             + "\n\nFinal answer requirements:\n"
             + "- Use inline numeric citations like [1] after source-backed factual claims.\n"
             + "- Prefer file/chunk-level references over knowledge-base metadata.\n"
-            + "- Do not write a separate Sources/References section; the application will append it.\n"
+            + "- Do not write any separate Sources/References/Источники section. Open WebUI citation UI will show references separately.\n"
             + "- If a statement is not supported by the listed references, mark it as an inference or limitation."
         )
         return [*list(messages or []), {"role": "user", "content": instruction}]
@@ -1096,7 +1083,7 @@ class Pipe:
         if isinstance(result, dict) and result.get("kind") == "answer":
             # If the model returned a final answer before the no-tools synthesis
             # stage, we cannot reliably inject citations into the already-created
-            # text. Append numbered references at least.
+            # text. Citation events are emitted separately; do not append a visible Sources section unless explicitly enabled.
             yield self._sanitize_final_answer(result.get("answer") or "No response produced.")
             sources_md = self._render_tool_sources_markdown(prepared_sources)
             if sources_md:
@@ -1123,7 +1110,7 @@ class Pipe:
             "Do not call tools. Do not output XML/JSON/tool markup. Never write <tool_call>, <function=...>, or <parameter>. "
             "If evidence is incomplete, state the limitation. "
             "If a citation_map is present, cite factual claims inline with [1], [2], etc. "
-            "Do not create a final Sources/References section yourself; the application will append extracted references after your answer."
+            "Do not create a final Sources/References/Источники section yourself. The pipe emits Open WebUI citation events separately."
         )
         stream_messages = [*messages, {"role": "user", "content": prompt}]
         async for token in self._external_chat_completion_stream(
