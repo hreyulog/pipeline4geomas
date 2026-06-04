@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research
-version: 0.1.5-simple-or-hyde
+version: 0.1.6-tool-introspection-kb-depth
 license: MIT
 requirements: pydantic>=2.0.0, httpx>=0.27.0
 
@@ -72,18 +72,39 @@ class Pipe:
 
         MAX_ITERATIONS: int = Field(default=5)
         FORCE_FINAL_AFTER_INFORMATIVE_ROUND: bool = Field(default=True)
+        METADATA_ONLY_KNOWLEDGE_TOOLS_NOT_INFORMATIVE: bool = Field(
+            default=True,
+            description="Do not treat list/search/query_knowledge_bases metadata as sufficient evidence for final answer; require file/content retrieval.",
+        )
+        GUIDE_AFTER_KB_METADATA_ONLY: bool = Field(
+            default=True,
+            description="If only KB metadata was retrieved, inject an instruction to call query_knowledge_files/search_knowledge_files next.",
+        )
+        ANSWER_TOOL_INTROSPECTION_DETERMINISTICALLY: bool = Field(
+            default=True,
+            description="When the LLM request policy classifies the request as tool_introspection, answer from the loaded tool registry.",
+        )
+        USE_LLM_REQUEST_POLICY: bool = Field(
+            default=True,
+            description="Use a compact LLM JSON policy step for direct/tool_loop/tool_introspection and HyDE decisions instead of hardcoded keyword routing.",
+        )
+        REQUEST_POLICY_MAX_TOKENS: int = Field(default=384)
+        REQUEST_POLICY_FALLBACK_MODE: str = Field(
+            default="tool_loop",
+            description="Fallback mode if policy JSON parsing fails: direct, tool_loop, or tool_introspection. Default tool_loop is conservative for research assistants.",
+        )
         MAX_SAME_TOOL_SIGNATURE_CALLS: int = Field(default=1)
         MAX_CONSECUTIVE_UNINFORMATIVE_ROUNDS: int = Field(default=1)
         MIN_INFORMATIVE_TOOL_CHARS: int = Field(default=200)
         TOOL_RESULT_MAX_CHARS: int = Field(default=12000)
 
-        # Simple vs complex mode.
+        # Deprecated: retained for backwards compatibility. Main routing now uses USE_LLM_REQUEST_POLICY.
         SIMPLE_QUERIES_USE_NORMAL_MODE: bool = Field(
-            default=True,
-            description="Simple greetings/translations/rewrites/general short questions are answered directly without tools or HyDE.",
+            default=False,
+            description="Deprecated. Main routing uses LLM request policy instead of keyword heuristics.",
         )
         ENABLE_QUERY_PLANNER: bool = Field(default=True)
-        HYDE_ONLY_FOR_COMPLEX_QUERIES: bool = Field(default=True)
+        HYDE_ONLY_FOR_COMPLEX_QUERIES: bool = Field(default=False, description="Deprecated. HyDE is controlled by LLM request policy.")
         COMPLEX_QUERY_MIN_CHARS: int = Field(default=80)
         USE_HYDE_IN_KNOWLEDGE_PROMPT: bool = Field(default=True)
         FORCE_HYDE_IN_SEMANTIC_KNOWLEDGE_QUERIES: bool = Field(
@@ -154,7 +175,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.1.5", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.1.7", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -191,9 +212,10 @@ class Pipe:
         await self._emit(__event_emitter__, "🧭 Native tool loop started", done=False)
         await self._emit(__event_emitter__, f"🤖 LLM endpoint: {self.valves.LLM_BASE_URL.rstrip('/')} | model: {self.valves.LLM_MODEL}", done=False)
 
-        # Simple mode: no tools, no HyDE.
-        if self.valves.SIMPLE_QUERIES_USE_NORMAL_MODE and self._looks_like_simple_direct_question(query):
-            await self._emit(__event_emitter__, "💬 Simple request detected: ordinary direct mode, no tools/HyDE", done=False)
+        request_policy = await self._classify_request_policy(query=query, messages=messages, event_emitter=__event_emitter__)
+
+        if request_policy.get("mode") == "direct":
+            await self._emit(__event_emitter__, "💬 Request policy: direct answer, no tools/HyDE", done=False)
             answer = await self._direct_answer(messages)
             yield self._sanitize_final_answer(answer or "No response produced.")
             await self._emit(__event_emitter__, f"✅ Direct answer finished in {time.time() - started:.1f}s", done=True)
@@ -211,6 +233,7 @@ class Pipe:
             "__oauth_token__": __oauth_token__,
             "__messages__": messages,
             "__files__": [] if self.valves.IGNORE_ATTACHED_CHAT_FILES else ((__files__ or body.get("files", [])) if isinstance(body, dict) else (__files__ or [])),
+            "__request_policy__": request_policy,
         }
 
         tools_dict = await self._load_tools(
@@ -231,6 +254,12 @@ class Pipe:
         if self.valves.BUILTIN_KNOWLEDGE_TOOLS_ONLY:
             await self._emit(__event_emitter__, "📚 Knowledge mode: builtin knowledge tools only; chat attachments are ignored", done=False)
 
+        if self.valves.ANSWER_TOOL_INTROSPECTION_DETERMINISTICALLY and request_policy.get("mode") == "tool_introspection":
+            await self._emit(__event_emitter__, "🧰 Request policy: tool introspection; answering from loaded OWUI tool registry", done=False)
+            yield self._answer_tool_introspection(tool_names, tools_dict)
+            await self._emit(__event_emitter__, f"✅ Tool introspection finished in {time.time() - started:.1f}s", done=True)
+            return
+
         if not tool_names:
             await self._emit(__event_emitter__, "ℹ️ No tools loaded; answering directly", done=False)
             answer = await self._direct_answer(messages)
@@ -238,7 +267,7 @@ class Pipe:
             await self._emit(__event_emitter__, f"✅ Direct answer finished in {time.time() - started:.1f}s", done=True)
             return
 
-        search_plan = await self._maybe_formulate_search_plan(query=query, messages=messages, tool_names=tool_names, event_emitter=__event_emitter__)
+        search_plan = await self._maybe_formulate_search_plan(query=query, messages=messages, tool_names=tool_names, event_emitter=__event_emitter__, request_policy=request_policy)
         extra_params["__search_plan__"] = search_plan
 
         try:
@@ -257,6 +286,58 @@ class Pipe:
         yield self._sanitize_final_answer(answer or "No response produced.")
         await self._emit(__event_emitter__, f"✅ Native tool loop finished in {time.time() - started:.1f}s", done=True)
 
+    async def _classify_request_policy(self, *, query: str, messages: list[dict[str, Any]], event_emitter) -> dict[str, Any]:
+        """LLM-based request policy. Replaces hardcoded keyword intent routing.
+
+        Output modes:
+        - direct: answer without tools/HyDE
+        - tool_introspection: user asks about available tools/capabilities; answer from actual registry after loading tools
+        - tool_loop: expose available tools and let native function-calling decide
+        """
+        fallback = {"mode": self.valves.REQUEST_POLICY_FALLBACK_MODE, "use_hyde": False, "reason": "fallback"}
+        if not self.valves.USE_LLM_REQUEST_POLICY:
+            return fallback
+        try:
+            recent_history = self._compact_recent_history(messages, 8, 6000)
+            prompt = (
+                "Classify the latest user request for an Open WebUI native tool-using assistant.\n"
+                "Return STRICT JSON only with keys: mode, use_hyde, reason.\n"
+                "mode must be one of: direct, tool_loop, tool_introspection.\n"
+                "Definitions:\n"
+                "- direct: ordinary conversation, greeting, translation, rewriting, explanation, or task that does not need external/internal data and is not asking about available tools.\n"
+                "- tool_introspection: user asks what tools/capabilities/integrations this assistant has or can use.\n"
+                "- tool_loop: request likely needs internal knowledge bases, files, web/GIS/tools, current facts, multi-step research, or the user explicitly asks to search/use a source.\n"
+                "use_hyde: true only when semantic retrieval/deep research over documents would benefit from a hypothetical answer/query expansion; false for simple/direct/tool introspection.\n"
+                "Do not use keyword matching; judge the intent semantically.\n\n"
+                f"Recent chat history:\n{recent_history}\n\n"
+                f"Latest user request:\n{query}"
+            )
+            response = await self._external_chat_completion(
+                messages=[
+                    {"role": "system", "content": "Return valid JSON only. Do not call tools."},
+                    {"role": "user", "content": prompt},
+                ],
+                tools_param=None,
+                use_tools=False,
+                max_tokens=self.valves.REQUEST_POLICY_MAX_TOKENS,
+            )
+            raw = (self._first_message_from_completion(response).get("content") or "").strip()
+            parsed = self._extract_json_object(raw)
+            mode = str(parsed.get("mode") or fallback["mode"]).strip().lower()
+            if mode not in {"direct", "tool_loop", "tool_introspection"}:
+                mode = fallback["mode"]
+            policy = {
+                "mode": mode,
+                "use_hyde": bool(parsed.get("use_hyde", False)),
+                "reason": str(parsed.get("reason") or "").strip()[:500],
+            }
+        except Exception as exc:
+            self._debug("request_policy:fallback", {"error": f"{type(exc).__name__}: {exc}"})
+            policy = fallback
+        await self._emit(event_emitter, f"🧭 Request policy: {policy.get('mode')} | HyDE: {bool(policy.get('use_hyde'))} | {truncate_text(policy.get('reason'), 160)}", done=False)
+        self._debug("request_policy", policy)
+        return policy
+
     async def _direct_answer(self, messages: list[dict[str, Any]]) -> str:
         direct_messages = [
             {"role": "system", "content": "Answer directly and briefly in the user's language. Do not use tools."},
@@ -266,12 +347,15 @@ class Pipe:
         msg = self._first_message_from_completion(response)
         return str(msg.get("content") or "") if isinstance(msg, Mapping) else ""
 
-    async def _maybe_formulate_search_plan(self, *, query: str, messages: list[dict[str, Any]], tool_names: list[str], event_emitter) -> dict[str, Any]:
+    async def _maybe_formulate_search_plan(self, *, query: str, messages: list[dict[str, Any]], tool_names: list[str], event_emitter, request_policy: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         if not self.valves.ENABLE_QUERY_PLANNER or not tool_names:
             return {}
-        if self.valves.HYDE_ONLY_FOR_COMPLEX_QUERIES and not self._looks_like_complex_research_query(query):
-            await self._emit(event_emitter, "💬 Ordinary query mode: HyDE disabled", done=False)
-            return {"standalone_query": query, "focused_queries": [query], "hyde": "", "reason": "not complex"}
+
+        request_policy = request_policy or {}
+        if not bool(request_policy.get("use_hyde", False)):
+            await self._emit(event_emitter, "💬 Request policy: ordinary tool mode; HyDE disabled", done=False)
+            standalone = self._infer_standalone_query(query, messages)
+            return {"standalone_query": standalone, "focused_queries": [standalone], "hyde": "", "reason": request_policy.get("reason", "hyde disabled by request policy")}
 
         fallback = self._fallback_search_plan(query, messages)
         try:
@@ -314,45 +398,29 @@ class Pipe:
         return plan
 
     def _fallback_search_plan(self, query: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        """Generic fallback only; no business/domain-specific intent rules.
+
+        The preferred path is the LLM query planner. This fallback keeps the
+        original request as the search target and creates a generic HyDE prompt
+        without hardcoding geology/object names.
+        """
         cleaned = self._clean_user_query_for_retrieval(self._infer_standalone_query(query, messages))
-        entity = self._extract_geology_entity(cleaned) or cleaned
-        qlow = cleaned.lower()
-        if any(x in qlow for x in ["лекын", "талбей", "талб", "месторожд", "площад"]):
-            standalone = f"{entity} геологическое строение литология структуры геохимические аномалии оруденение фондовые данные"
-            focused = [
-                standalone,
-                f"{entity} геологическое строение стратиграфия литология разломы антиклиналь",
-                f"{entity} геохимические аномалии вторичные ореолы рассеяния Cu Mo Pb Zn Ag Ba Co",
-                f"{entity} перспективные участки фланги поисковые признаки рудоконтролирующие структуры",
-                f"{entity} проект ГРР отчет фондовые данные минерализация колчеданная формация",
-            ]
-        else:
-            standalone = cleaned
-            focused = [cleaned]
-        focused = self._dedupe([x.strip() for x in focused if x and x.strip()])[:5]
+        standalone = cleaned or str(query or "").strip()
+        focused = self._dedupe([standalone])
         hyde = (
-            f"В релевантном фондовом геологическом документе по объекту {entity} описаны геологическое строение, "
-            "литологические комплексы, разрывные нарушения и рудоконтролирующие структуры, геохимические аномалии, "
-            "вторичные ореолы рассеяния, элементы-индикаторы, перспективные участки, результаты геологоразведочных работ "
-            "и рекомендации по дальнейшему изучению объекта."
+            "A relevant internal document answering this request would likely contain the named entities from the query, "
+            "specific facts, source document titles, dates, terminology used by the project, evidence snippets, limitations, "
+            "and conclusions directly addressing the user's requested analysis."
         )
-        return {"standalone_query": standalone, "focused_queries": focused, "hyde": hyde, "reason": "heuristic fallback"}
+        return {"standalone_query": standalone, "focused_queries": focused, "hyde": hyde, "reason": "generic fallback"}
 
     def _clean_user_query_for_retrieval(self, text: str) -> str:
-        t = str(text or "")
-        patterns = [
-            r"проведи\s+глубокое\s+иссло?едование\s+объекта", r"проведи\s+исследование\s+объекта",
-            r"на\s+основе\s+баз[аы]\s+знани[йя]", r"на\s+основе\s+фондовых\s+данных",
-            r"поищи\s+в\s+базе\s+знаний", r"поищи\s+в\s+фондовых\s+данных",
-            r"поищи", r"найди", r"исследуй", r"проанализируй",
-        ]
-        for pat in patterns:
-            t = re.sub(pat, " ", t, flags=re.IGNORECASE)
-        return re.sub(r"\s+", " ", t).strip(" .,:;\n\t") or str(text or "").strip()
+        # Keep fallback generic: do not remove domain phrases or classify intent via keywords.
+        return re.sub(r"\s+", " ", str(text or "")).strip(" .,:;\n\t")
 
     def _extract_geology_entity(self, text: str) -> str:
-        m = re.search(r"(Лекын[-\s–—]?Тал[бь]ей\w*\s+площад\w*|Лекын[-\s–—]?Тал[бь]ей\w*\s+месторожд\w*|Лекын[-\s–—]?Тал[бь]ей\w*)", text, flags=re.IGNORECASE)
-        return m.group(0).strip() if m else ""
+        # Deprecated compatibility hook. Entity extraction is now delegated to the LLM query planner.
+        return ""
 
     def _normalize_search_plan(self, parsed: Any, fallback: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(parsed, dict):
@@ -374,14 +442,21 @@ class Pipe:
         return {"standalone_query": standalone or fallback.get("standalone_query", ""), "focused_queries": focused, "hyde": hyde, "reason": str(parsed.get("reason") or "")}
 
     def _is_weak_planned_query(self, query: str, fallback_query: str = "") -> bool:
-        q = (query or "").strip().lower()
+        q = (query or "").strip()
         if not q:
             return True
         if len(q) < max(30, self.valves.WEAK_TOOL_QUERY_MIN_CHARS):
             return True
-        if fallback_query and len(fallback_query) > len(q) + 25 and self._domain_keyword_hits(q) < self.valves.MIN_DOMAIN_KEYWORD_HITS:
+        if fallback_query and len(fallback_query) > len(q) + 40 and self._token_overlap_ratio(q, fallback_query) < 0.25:
             return True
         return False
+
+    def _token_overlap_ratio(self, a: str, b: str) -> float:
+        ta = set(re.findall(r"[\wА-Яа-яЁё-]{4,}", (a or "").lower()))
+        tb = set(re.findall(r"[\wА-Яа-яЁё-]{4,}", (b or "").lower()))
+        if not ta or not tb:
+            return 0.0
+        return len(ta & tb) / max(1, min(len(ta), len(tb)))
 
     async def _run_native_tool_loop(self, *, messages: list[dict[str, Any]], tools_dict: dict[str, Any], extra_params: dict[str, Any], event_emitter) -> str:
         current_messages = self._build_agent_messages(messages, search_plan=extra_params.get("__search_plan__"))
@@ -422,12 +497,31 @@ class Pipe:
             await self._emit(event_emitter, f"🧰 Tool calls: {', '.join(names)}", done=False)
             current_messages.append({"role": "assistant", "content": content, "tool_calls": filtered})
             round_info = False
+            metadata_only_tool_names: list[str] = []
+            content_tool_names: list[str] = []
             for tc in filtered:
+                tool_name = ((tc.get("function") or {}).get("name") or "unknown")
                 result = await self._execute_tool_call(tc, tools_dict, {**extra_params, "__messages__": current_messages}, event_emitter)
                 result_content = self._compact_tool_result_for_llm(result.get("content", ""))
-                if self._tool_result_is_informative(result_content):
+                if self._is_knowledge_metadata_tool(tool_name):
+                    metadata_only_tool_names.append(tool_name)
+                else:
+                    content_tool_names.append(tool_name)
+                if self._tool_result_is_informative(result_content, tool_name=tool_name):
                     round_info = True
                 current_messages.append({"role": "tool", "tool_call_id": result["tool_call_id"], "content": result_content})
+
+            if metadata_only_tool_names and not round_info and self.valves.GUIDE_AFTER_KB_METADATA_ONLY:
+                await self._emit(event_emitter, "📚 KB metadata found; requesting file/content-level knowledge search", done=False)
+                current_messages.append({
+                    "role": "user",
+                    "content": (
+                        "The previous tool call only found knowledge-base metadata or database names. "
+                        "For a deep research answer, call a content-level knowledge tool next: "
+                        "query_knowledge_files or search_knowledge_files. Use the search_plan standalone_query/focused_queries/HyDE as the query. "
+                        "Do not finalize yet unless you have actual file chunks/content."
+                    ),
+                })
 
             if round_info:
                 informative_seen = True
@@ -612,7 +706,7 @@ class Pipe:
         if self.valves.REWRITE_WEAK_TOOL_QUERIES:
             if len(cur) < self.valves.WEAK_TOOL_QUERY_MIN_CHARS and len(preferred) > len(cur) + 20:
                 return True
-            if self._domain_keyword_hits(cur) < self.valves.MIN_DOMAIN_KEYWORD_HITS and self._domain_keyword_hits(preferred) >= self.valves.MIN_DOMAIN_KEYWORD_HITS:
+            if preferred and len(preferred) > len(cur) + 40 and self._token_overlap_ratio(cur, preferred) < 0.25:
                 return True
         return False
 
@@ -704,9 +798,18 @@ class Pipe:
         limit = max(1000, self.valves.TOOL_RESULT_MAX_CHARS)
         return text if len(text) <= limit else text[:limit] + "\n...[tool result truncated]"
 
-    def _tool_result_is_informative(self, text: Any) -> bool:
+    def _tool_result_is_informative(self, text: Any, tool_name: str = "") -> bool:
         t = self._stringify(text).strip()
-        return bool(t and t not in {"[]", "{}", "null", "None"} and not t.startswith("Error executing") and len(t) >= self.valves.MIN_INFORMATIVE_TOOL_CHARS)
+        if not (t and t not in {"[]", "{}", "null", "None"} and not t.startswith("Error executing") and len(t) >= self.valves.MIN_INFORMATIVE_TOOL_CHARS):
+            return False
+        if self.valves.METADATA_ONLY_KNOWLEDGE_TOOLS_NOT_INFORMATIVE and self._is_knowledge_metadata_tool(tool_name):
+            # list/search/query_knowledge_bases generally returns KB names/IDs/scores, not document evidence.
+            # For deep research, require file-level/content-level tools before synthesis.
+            return False
+        return True
+
+    def _is_knowledge_metadata_tool(self, tool_name: str) -> bool:
+        return str(tool_name or "") in {"list_knowledge", "list_knowledge_bases", "search_knowledge_bases", "query_knowledge_bases"}
 
     def _disabled_builtin_names(self) -> set[str]:
         disabled = set()
@@ -766,36 +869,69 @@ class Pipe:
                 parts.append(f"{m.get('role')}: {truncate_text(m.get('content'), 1200)}")
         return "\n".join(parts)[-max_chars:]
 
+    def _looks_like_tool_introspection_question(self, query: str) -> bool:
+        # Deprecated. Main path uses _classify_request_policy().
+        return False
+
+    def _answer_tool_introspection(self, tool_names: list[str], tools_dict: dict[str, Any]) -> str:
+        names = sorted(tool_names or [])
+        if not names:
+            return "当前没有加载到 Open WebUI 工具。我可以直接回答普通问题，但无法执行知识库/网页/GIS 等工具调用。"
+
+        categories = {
+            "知识库 / Knowledge": [],
+            "Web": [],
+            "GIS / Maps": [],
+            "自动化 / Tasks": [],
+            "其他": [],
+        }
+        for name in names:
+            n = name.lower()
+            if "knowledge" in n or "file" in n or "view_file" in n:
+                categories["知识库 / Knowledge"].append(name)
+            elif "web" in n or "url" in n or "fetch" in n:
+                categories["Web"].append(name)
+            elif "gis" in n or "arcgis" in n or "map" in n or "layer" in n:
+                categories["GIS / Maps"].append(name)
+            elif "task" in n or "automation" in n:
+                categories["自动化 / Tasks"].append(name)
+            else:
+                categories["其他"].append(name)
+
+        lines = ["我当前能看到这些 Open WebUI 工具："]
+        for cat, items in categories.items():
+            if not items:
+                continue
+            lines.append(f"\n**{cat}**")
+            for item in items:
+                spec = (tools_dict.get(item) or {}).get("spec") or {}
+                desc = str(spec.get("description") or "").strip()
+                if desc:
+                    lines.append(f"- `{item}` — {desc[:160]}")
+                else:
+                    lines.append(f"- `{item}`")
+        lines.append("\n说明：是否使用工具由请求策略和模型的 native tool calling 决定；需要内部资料时，我会通过 builtin knowledge tools 主动检索，而不是依赖聊天里手动 attach 的知识库。")
+        return "\n".join(lines)
+
     def _looks_like_simple_direct_question(self, query: str) -> bool:
-        q = (query or "").strip().lower()
-        if not q:
-            return True
-        simple_exact = {"привет", "здравствуйте", "спасибо", "ок", "hello", "hi", "кто ты", "что ты умеешь"}
-        if q in simple_exact:
-            return True
-        simple_tasks = ["переведи", "перепиши", "сократи", "исправь", "объясни простыми словами"]
-        if len(q) < 120 and any(q.startswith(x) for x in simple_tasks) and not any(w in q for w in ["баз", "фонд", "поищи", "исслед", "анализ", "gis", "гис"]):
-            return True
-        if len(q) < 70 and not any(w in q for w in ["база", "знани", "фонд", "поищи", "исслед", "анализ", "отчет", "gis", "гис", "web", "интернет", "месторожд", "геолог"]):
-            return True
+        # Deprecated. Main path uses _classify_request_policy().
         return False
 
     def _looks_like_complex_research_query(self, query: str) -> bool:
-        q = (query or "").lower()
-        complex_markers = ["глубок", "исслед", "анализ", "отчет", "база", "знани", "фонд", "поищи", "геолог", "месторожд", "площад", "критер", "аномал", "структур", "литолог", "gis", "гис"]
-        return len(q) >= self.valves.COMPLEX_QUERY_MIN_CHARS or any(m in q for m in complex_markers)
+        # Deprecated. HyDE decision comes from _classify_request_policy().
+        return True
 
     def _is_generic_tool_query(self, value: str) -> bool:
-        text = (value or "").strip().lower()
+        text = (value or "").strip()
         if not text:
             return True
-        exact = {"поищи в базе", "поищи в базе знаний", "поищи в фондовых данных", "search knowledge", "search database", "find in knowledge base"}
-        return text in exact or (len(text) < 18 and any(w in text for w in ["поищи", "найди", "база", "search"]))
+        tokens = re.findall(r"[\wА-Яа-яЁё-]{3,}", text)
+        # Generic means too short/low-information, not a business-specific keyword list.
+        return len(tokens) <= 2 and len(text) < 30
 
     def _domain_keyword_hits(self, text: str) -> int:
-        t = (text or "").lower()
-        kws = ["лекын", "талбей", "талб", "месторожд", "площад", "геолог", "литолог", "структур", "геохим", "аномал", "руд", "фланг", "фонд", "разлом"]
-        return sum(1 for k in kws if k in t)
+        # Deprecated compatibility shim. Avoid domain-specific keywords in routing.
+        return len(set(re.findall(r"[\wА-Яа-яЁё-]{5,}", (text or "").lower())))
 
     def _dedupe(self, items: list[str]) -> list[str]:
         out = []
