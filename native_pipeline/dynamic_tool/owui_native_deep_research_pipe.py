@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research
-version: 0.1.8-gis-prompt-policy
+version: 0.1.9-streaming-no-chinese
 license: MIT
 requirements: pydantic>=2.0.0, httpx>=0.27.0
 
@@ -68,6 +68,8 @@ class Pipe:
         LLM_TEMPERATURE: float = Field(default=0.15)
         LLM_MAX_TOKENS: int = Field(default=2048)
         FINAL_MAX_TOKENS: int = Field(default=2048)
+        STREAM_FINAL_ANSWER: bool = Field(default=True, description="Stream the final no-tools answer token by token after tool calls finish.")
+        STREAM_DIRECT_ANSWER: bool = Field(default=True, description="Stream direct/simple answers token by token.")
         QUERY_PLANNER_MAX_TOKENS: int = Field(default=768)
 
         MAX_ITERATIONS: int = Field(default=5)
@@ -195,7 +197,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.1.8", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.1.9", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -236,8 +238,16 @@ class Pipe:
 
         if request_policy.get("mode") == "direct":
             await self._emit(__event_emitter__, "💬 Request policy: direct answer, no tools/HyDE", done=False)
-            answer = await self._direct_answer(messages)
-            yield self._sanitize_final_answer(answer or "No response produced.")
+            if self.valves.STREAM_DIRECT_ANSWER:
+                emitted = False
+                async for chunk in self._direct_answer_stream(messages):
+                    emitted = True
+                    yield chunk
+                if not emitted:
+                    yield "No response produced."
+            else:
+                answer = await self._direct_answer(messages)
+                yield self._sanitize_final_answer(answer or "No response produced.")
             await self._emit(__event_emitter__, f"✅ Direct answer finished in {time.time() - started:.1f}s", done=True)
             return
 
@@ -288,8 +298,16 @@ class Pipe:
 
         if not tool_names:
             await self._emit(__event_emitter__, "ℹ️ No tools loaded; answering directly", done=False)
-            answer = await self._direct_answer(messages)
-            yield self._sanitize_final_answer(answer or "No response produced.")
+            if self.valves.STREAM_DIRECT_ANSWER:
+                emitted = False
+                async for chunk in self._direct_answer_stream(messages):
+                    emitted = True
+                    yield chunk
+                if not emitted:
+                    yield "No response produced."
+            else:
+                answer = await self._direct_answer(messages)
+                yield self._sanitize_final_answer(answer or "No response produced.")
             await self._emit(__event_emitter__, f"✅ Direct answer finished in {time.time() - started:.1f}s", done=True)
             return
 
@@ -297,7 +315,7 @@ class Pipe:
         extra_params["__search_plan__"] = search_plan
 
         try:
-            answer = await self._run_native_tool_loop(
+            result = await self._run_native_tool_loop(
                 messages=messages,
                 tools_dict=tools_dict,
                 extra_params=extra_params,
@@ -309,7 +327,8 @@ class Pipe:
             yield f"Native tool loop failed: {type(exc).__name__}: {exc}"
             return
 
-        yield self._sanitize_final_answer(answer or "No response produced.")
+        async for chunk in self._stream_tool_loop_result(result):
+            yield chunk
         await self._emit(__event_emitter__, f"✅ Native tool loop finished in {time.time() - started:.1f}s", done=True)
 
     def _is_gis_tool_name(self, name: str) -> bool:
@@ -505,7 +524,7 @@ class Pipe:
             return 0.0
         return len(ta & tb) / max(1, min(len(ta), len(tb)))
 
-    async def _run_native_tool_loop(self, *, messages: list[dict[str, Any]], tools_dict: dict[str, Any], extra_params: dict[str, Any], event_emitter) -> str:
+    async def _run_native_tool_loop(self, *, messages: list[dict[str, Any]], tools_dict: dict[str, Any], extra_params: dict[str, Any], event_emitter) -> dict[str, Any]:
         current_messages = self._build_agent_messages(messages, search_plan=extra_params.get("__search_plan__"), gis_tool_prompt=extra_params.get("__gis_tool_prompt__"))
         tools_param = self._build_openai_tools_param(tools_dict)
         executed_signatures: dict[str, int] = {}
@@ -521,8 +540,8 @@ class Pipe:
 
             if not tool_calls:
                 if content:
-                    return content
-                return await self._final_without_tools(current_messages, tools_dict=tools_dict, extra_params=extra_params, event_emitter=event_emitter)
+                    return {"kind": "answer", "answer": content}
+                return self._final_request(current_messages)
 
             normalized = self._normalize_tool_calls(tool_calls)
             filtered = []
@@ -538,7 +557,7 @@ class Pipe:
                 await self._emit(event_emitter, f"⏭️ Skipped repeated tool call(s): {', '.join(skipped[:4])}", done=False)
             if not filtered:
                 current_messages.append({"role": "user", "content": "Do not repeat tool calls. Provide the final answer now from the evidence gathered."})
-                return await self._final_without_tools(current_messages, tools_dict=tools_dict, extra_params=extra_params, event_emitter=event_emitter)
+                return self._final_request(current_messages)
 
             names = [((tc.get("function") or {}).get("name") or "unknown") for tc in filtered]
             await self._emit(event_emitter, f"🧰 Tool calls: {', '.join(names)}", done=False)
@@ -579,13 +598,13 @@ class Pipe:
             if informative_seen and self.valves.FORCE_FINAL_AFTER_INFORMATIVE_ROUND:
                 await self._emit(event_emitter, "🧩 Tool evidence collected; generating final answer", done=False)
                 current_messages.append({"role": "user", "content": "You have current tool evidence. Provide the final answer now. Do not call more tools. Do not output tool markup."})
-                return await self._final_without_tools(current_messages, tools_dict=tools_dict, extra_params=extra_params, event_emitter=event_emitter)
+                return self._final_request(current_messages)
             if uninformative_rounds > self.valves.MAX_CONSECUTIVE_UNINFORMATIVE_ROUNDS:
                 current_messages.append({"role": "user", "content": "Tool results are not adding useful information. Provide the best final answer with limitations."})
-                return await self._final_without_tools(current_messages, tools_dict=tools_dict, extra_params=extra_params, event_emitter=event_emitter)
+                return self._final_request(current_messages)
 
         current_messages.append({"role": "user", "content": "Maximum tool iterations reached. Provide the final answer now without tools."})
-        return await self._final_without_tools(current_messages, tools_dict=tools_dict, extra_params=extra_params, event_emitter=event_emitter)
+        return self._final_request(current_messages)
 
     def _build_agent_messages(self, messages: list[dict[str, Any]], search_plan: Optional[dict[str, Any]] = None, gis_tool_prompt: Optional[str] = None) -> list[dict[str, Any]]:
         system = self.valves.SYSTEM_PROMPT.strip()
@@ -776,6 +795,92 @@ class Pipe:
                 return str(v or "").strip()
         return ""
 
+    def _final_request(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"kind": "final_request", "messages": list(messages or [])}
+
+    async def _stream_tool_loop_result(self, result: Any):
+        if isinstance(result, dict) and result.get("kind") == "final_request":
+            messages = result.get("messages") or []
+            if self.valves.STREAM_FINAL_ANSWER:
+                emitted = False
+                async for token in self._final_without_tools_stream(messages):
+                    emitted = True
+                    yield token
+                if not emitted:
+                    answer = await self._final_without_tools(messages)
+                    yield self._sanitize_final_answer(answer or "No response produced.")
+            else:
+                answer = await self._final_without_tools(messages)
+                yield self._sanitize_final_answer(answer or "No response produced.")
+            return
+        if isinstance(result, dict) and result.get("kind") == "answer":
+            yield self._sanitize_final_answer(result.get("answer") or "No response produced.")
+            return
+        yield self._sanitize_final_answer(result or "No response produced.")
+
+    async def _direct_answer_stream(self, messages: list[dict[str, Any]]):
+        async for token in self._external_chat_completion_stream(
+            messages=[{"role": "system", "content": self.valves.SYSTEM_PROMPT}, *self._strip_tool_messages(messages)],
+            tools_param=None,
+            use_tools=False,
+            max_tokens=self.valves.FINAL_MAX_TOKENS,
+        ):
+            yield token
+
+    async def _final_without_tools_stream(self, messages: list[dict[str, Any]]):
+        prompt = (
+            "Provide the FINAL answer now based only on the conversation and tool results above. "
+            "Do not call tools. Do not output XML/JSON/tool markup. Never write <tool_call>, <function=...>, or <parameter>. "
+            "If evidence is incomplete, state the limitation."
+        )
+        stream_messages = [*messages, {"role": "user", "content": prompt}]
+        async for token in self._external_chat_completion_stream(
+            messages=stream_messages,
+            tools_param=None,
+            use_tools=False,
+            max_tokens=self.valves.FINAL_MAX_TOKENS,
+        ):
+            yield token
+
+    async def _external_chat_completion_stream(self, *, messages: list[dict[str, Any]], tools_param: Optional[list[dict[str, Any]]], use_tools: bool, max_tokens: int):
+        base = self.valves.LLM_BASE_URL.rstrip("/")
+        headers = {"Content-Type": "application/json"}
+        if self.valves.LLM_API_KEY:
+            headers["Authorization"] = f"Bearer {self.valves.LLM_API_KEY}"
+        payload = {
+            "model": self.valves.LLM_MODEL,
+            "messages": messages,
+            "stream": True,
+            "temperature": self.valves.LLM_TEMPERATURE,
+            "max_tokens": max_tokens,
+            "frequency_penalty": 0.2,
+        }
+        if use_tools and tools_param:
+            payload["tools"] = tools_param
+            payload["tool_choice"] = "auto"
+        self._debug("llm_stream_request", {"url": f"{base}/chat/completions", "tools_count": len(tools_param or []) if use_tools else 0, "messages": len(messages)})
+        async with httpx.AsyncClient(timeout=self.valves.LLM_TIMEOUT_SECONDS) as client:
+            async with client.stream("POST", f"{base}/chat/completions", headers=headers, json=payload) as r:
+                if r.status_code >= 400:
+                    text = await r.aread()
+                    raise RuntimeError(f"LLM HTTP {r.status_code}: {truncate_text(text.decode('utf-8', errors='replace'), 1200)}")
+                async for line in r.aiter_lines():
+                    if not line:
+                        continue
+                    if line.startswith("data:"):
+                        line = line[len("data:"):].strip()
+                    if not line or line == "[DONE]":
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except Exception:
+                        continue
+                    choice = (data.get("choices") or [{}])[0]
+                    delta = choice.get("delta") or {}
+                    token = delta.get("content")
+                    if token:
+                        yield token
+
     async def _external_chat_completion(self, *, messages: list[dict[str, Any]], tools_param: Optional[list[dict[str, Any]]], use_tools: bool, max_tokens: int) -> dict[str, Any]:
         base = self.valves.LLM_BASE_URL.rstrip("/")
         headers = {"Content-Type": "application/json"}
@@ -921,31 +1026,42 @@ class Pipe:
         return False
 
     def _answer_tool_introspection(self, tool_names: list[str], tools_dict: dict[str, Any]) -> str:
+        """Deterministic tool-registry answer.
+
+        This intentionally bypasses the LLM for questions like "what tools do you have?".
+        If we ask the LLM directly, it often answers from its generic self-knowledge and
+        says it has no tools, even though the Pipe has already loaded OWUI tools. This
+        block answers from the real tools_dict registry.
+        """
         names = sorted(tool_names or [])
         if not names:
-            return "当前没有加载到 Open WebUI 工具。我可以直接回答普通问题，但无法执行知识库/网页/GIS 等工具调用。"
+            return (
+                "No Open WebUI tools are currently loaded. I can still answer ordinary "
+                "questions directly, but I cannot execute knowledge-base, web, GIS, or "
+                "other tool calls in this chat turn."
+            )
 
         categories = {
-            "知识库 / Knowledge": [],
+            "Knowledge": [],
             "Web": [],
             "GIS / Maps": [],
-            "自动化 / Tasks": [],
-            "其他": [],
+            "Tasks / Automation": [],
+            "Other": [],
         }
         for name in names:
             n = name.lower()
             if "knowledge" in n or "file" in n or "view_file" in n:
-                categories["知识库 / Knowledge"].append(name)
+                categories["Knowledge"].append(name)
             elif "web" in n or "url" in n or "fetch" in n:
                 categories["Web"].append(name)
             elif "gis" in n or "arcgis" in n or "map" in n or "layer" in n:
                 categories["GIS / Maps"].append(name)
             elif "task" in n or "automation" in n:
-                categories["自动化 / Tasks"].append(name)
+                categories["Tasks / Automation"].append(name)
             else:
-                categories["其他"].append(name)
+                categories["Other"].append(name)
 
-        lines = ["我当前能看到这些 Open WebUI 工具："]
+        lines = ["Currently loaded Open WebUI tools:"]
         for cat, items in categories.items():
             if not items:
                 continue
@@ -957,7 +1073,11 @@ class Pipe:
                     lines.append(f"- `{item}` — {desc[:160]}")
                 else:
                     lines.append(f"- `{item}`")
-        lines.append("\n说明：是否使用工具由请求策略和模型的 native tool calling 决定；需要内部资料时，我会通过 builtin knowledge tools 主动检索，而不是依赖聊天里手动 attach 的知识库。")
+        lines.append(
+            "\nNote: the request policy decides whether to answer directly or enter the native "
+            "tool loop. For internal data, I use builtin knowledge tools instead of relying "
+            "on chat-attached Knowledge/RAG context."
+        )
         return "\n".join(lines)
 
     def _looks_like_simple_direct_question(self, query: str) -> bool:
