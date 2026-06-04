@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research
-version: 0.2.1-sources-append
+version: 0.2.2-numbered-citations
 license: MIT
 requirements: pydantic>=2.0.0, httpx>=0.27.0
 
@@ -12,7 +12,9 @@ Design:
 - GIS/ArcGIS tools get an additional prompt based on arcgis_mcp workflow.
 - Search/query tool status shows the exact query/args used.
 - Weak/generic tool queries are replaced with the formulated standalone/HyDE query.
-- Tool results are scanned for source/citation metadata and a deterministic Sources section is appended.
+- Tool results are scanned for source/citation metadata and deterministic numbered references are appended.
+- Final synthesis is instructed to use inline numeric citations like [1], [2].
+- Optionally emits Open WebUI citation events in addition to Markdown references.
 """
 
 import ast
@@ -71,11 +73,25 @@ class Pipe:
         FINAL_MAX_TOKENS: int = Field(default=2048)
         STREAM_FINAL_ANSWER: bool = Field(default=True, description="Stream the final no-tools answer token by token after tool calls finish.")
         STREAM_DIRECT_ANSWER: bool = Field(default=True, description="Stream direct/simple answers token by token.")
-        APPEND_TOOL_SOURCES: bool = Field(default=True, description="Append deterministic Sources extracted from tool results after final answer.")
-        SOURCE_MAX_ITEMS: int = Field(default=12)
-        SOURCE_SNIPPET_MAX_CHARS: int = Field(default=360)
-        SOURCE_TITLE_MAX_CHARS: int = Field(default=160)
+        APPEND_TOOL_SOURCES: bool = Field(default=True, description="Append deterministic references extracted from tool results after final answer.")
+        USE_INLINE_NUMERIC_CITATIONS: bool = Field(
+            default=True,
+            description="Tell the final model answer to cite factual claims with inline numeric markers like [1], [2].",
+        )
+        EMIT_OPENWEBUI_CITATION_EVENTS: bool = Field(
+            default=True,
+            description="Also emit Open WebUI citation events. Rendering depends on the OWUI frontend/version.",
+        )
+        REFERENCES_HEADING: str = Field(default="## Источники")
+        SOURCE_MAX_ITEMS: int = Field(default=8)
+        SOURCE_SNIPPET_MAX_CHARS: int = Field(default=260)
+        SOURCE_TITLE_MAX_CHARS: int = Field(default=140)
         SOURCE_DEDUP_BY_TITLE_URL: bool = Field(default=True)
+        SHOW_SOURCE_TOOL_DETAILS: bool = Field(default=False, description="Show tool/query details in the References section. Default false for cleaner output.")
+        DROP_KB_METADATA_REFERENCES_WHEN_FILE_SOURCES_EXIST: bool = Field(
+            default=True,
+            description="If file/chunk-level knowledge sources are present, do not list knowledge-base metadata results as references.",
+        )
         QUERY_PLANNER_MAX_TOKENS: int = Field(default=768)
 
         MAX_ITERATIONS: int = Field(default=5)
@@ -194,7 +210,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.2.1", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "tool_visibility": "all_loaded_tools"})
+        self._debug("initialized", {"version": "0.2.2", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "tool_visibility": "all_loaded_tools"})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -324,7 +340,7 @@ class Pipe:
             yield f"Native tool loop failed: {type(exc).__name__}: {exc}"
             return
 
-        async for chunk in self._stream_tool_loop_result(result, extra_params.get("__tool_sources__", [])):
+        async for chunk in self._stream_tool_loop_result(result, extra_params.get("__tool_sources__", []), event_emitter=__event_emitter__):
             yield chunk
         await self._emit(__event_emitter__, f"✅ Native tool loop finished in {time.time() - started:.1f}s", done=True)
 
@@ -628,7 +644,8 @@ class Pipe:
             "Provide the FINAL answer now based only on the conversation and tool results above. "
             "Do not call tools. Do not output XML/JSON/tool markup. Never write <tool_call>, <function=...>, or <parameter>. "
             "If evidence is incomplete, state the limitation. "
-            "Do not create a final Sources/References section yourself; the application will append extracted sources after your answer."
+            "If a citation_map is present, cite factual claims inline with [1], [2], etc. "
+            "Do not create a final Sources/References section yourself; the application will append extracted references after your answer."
         )
         response = await self._external_chat_completion(messages=[*messages, {"role": "user", "content": prompt}], tools_param=None, use_tools=False, max_tokens=self.valves.FINAL_MAX_TOKENS)
         content = self._first_message_from_completion(response).get("content") or ""
@@ -848,34 +865,135 @@ class Pipe:
             out.append(s)
         return out
 
+    def _prepare_sources_for_references(self, sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        sources = self._dedupe_sources(sources or [])
+        if not sources:
+            return []
+
+        def is_kb_metadata(src: dict[str, Any]) -> bool:
+            tool = str(src.get("tool") or "").lower()
+            # KB database search/list results are useful for navigation, but bad as
+            # final citations when we have actual file/chunk sources.
+            return "knowledge_bases" in tool or "list_knowledge" in tool or "search_knowledge_bases" in tool
+
+        def is_content_source(src: dict[str, Any]) -> bool:
+            tool = str(src.get("tool") or "").lower()
+            if any(x in tool for x in ["knowledge_files", "view_knowledge_file", "view_file", "fetch", "web", "url", "gis", "arcgis", "layer", "project"]):
+                return True
+            snippet = str(src.get("snippet") or "")
+            return len(snippet) >= 120 and not is_kb_metadata(src)
+
+        if self.valves.DROP_KB_METADATA_REFERENCES_WHEN_FILE_SOURCES_EXIST and any(is_content_source(s) for s in sources):
+            sources = [s for s in sources if not is_kb_metadata(s)]
+
+        def sort_key(src: dict[str, Any]) -> tuple[int, str]:
+            tool = str(src.get("tool") or "").lower()
+            title = str(src.get("title") or "")
+            if any(x in tool for x in ["knowledge_files", "view_knowledge_file", "view_file"]):
+                rank = 0
+            elif any(x in tool for x in ["web", "url", "fetch"]):
+                rank = 1
+            elif any(x in tool for x in ["gis", "arcgis", "map", "layer", "project"]):
+                rank = 2
+            elif is_kb_metadata(src):
+                rank = 4
+            else:
+                rank = 3
+            return (rank, title)
+
+        prepared = sorted(sources, key=sort_key)[: max(1, int(self.valves.SOURCE_MAX_ITEMS))]
+        out = []
+        for i, src in enumerate(prepared, 1):
+            s2 = dict(src)
+            s2["ref_id"] = i
+            out.append(s2)
+        return out
+
+    def _format_sources_for_llm_citations(self, sources: list[dict[str, Any]]) -> str:
+        if not self.valves.USE_INLINE_NUMERIC_CITATIONS or not sources:
+            return ""
+        lines = [
+            "<citation_map>",
+            "Use these reference numbers for inline citations in the final answer. Cite factual claims with [n]. Use only these numbers. Do not create a Sources/References section.",
+        ]
+        for src in sources:
+            i = src.get("ref_id") or "?"
+            title = src.get("title") or src.get("tool") or f"Source {i}"
+            typ = src.get("type") or "Source"
+            snippet = src.get("snippet") or ""
+            url = src.get("url") or ""
+            line = f"[{i}] {typ}: {title}"
+            if url:
+                line += f" ({url})"
+            if snippet:
+                line += f" — {truncate_text(snippet, 420)}"
+            lines.append(line)
+        lines.append("</citation_map>")
+        return "\n".join(lines)
+
+    def _inject_citation_context(self, messages: list[dict[str, Any]], sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not self.valves.USE_INLINE_NUMERIC_CITATIONS or not sources:
+            return list(messages or [])
+        citation_map = self._format_sources_for_llm_citations(sources)
+        if not citation_map:
+            return list(messages or [])
+        instruction = (
+            citation_map
+            + "\n\nFinal answer requirements:\n"
+            + "- Use inline numeric citations like [1] after source-backed factual claims.\n"
+            + "- Prefer file/chunk-level references over knowledge-base metadata.\n"
+            + "- Do not write a separate Sources/References section; the application will append it.\n"
+            + "- If a statement is not supported by the listed references, mark it as an inference or limitation."
+        )
+        return [*list(messages or []), {"role": "user", "content": instruction}]
+
+    async def _emit_openwebui_citation_events(self, event_emitter, sources: list[dict[str, Any]]) -> None:
+        if not self.valves.EMIT_OPENWEBUI_CITATION_EVENTS or not event_emitter or not sources:
+            return
+        for src in sources:
+            try:
+                title = str(src.get("title") or src.get("tool") or "Source")
+                url = str(src.get("url") or "")
+                snippet = str(src.get("snippet") or title)
+                metadata = {"source": title, "name": title, "url": url, "type": src.get("type"), "ref_id": src.get("ref_id")}
+                await event_emitter({
+                    "type": "citation",
+                    "data": {
+                        "document": [snippet],
+                        "metadata": [metadata],
+                        "source": {"name": title, "url": url} if url else {"name": title},
+                    },
+                })
+            except Exception as exc:
+                self._debug("citation_event_failed", f"{type(exc).__name__}: {exc}")
+
     def _render_tool_sources_markdown(self, sources: list[dict[str, Any]]) -> str:
         if not self.valves.APPEND_TOOL_SOURCES or not sources:
             return ""
-        sources = self._dedupe_sources(sources)[: max(1, int(self.valves.SOURCE_MAX_ITEMS))]
+        sources = self._prepare_sources_for_references(sources)
         if not sources:
             return ""
-        lines = ["\n\n---\n## Sources"]
-        for i, src in enumerate(sources, 1):
-            typ = src.get("type") or "Source"
+        lines = ["\n\n---", self.valves.REFERENCES_HEADING]
+        for src in sources:
+            i = src.get("ref_id") or "?"
             title = src.get("title") or src.get("tool") or f"Source {i}"
             url = src.get("url") or ""
-            tool = src.get("tool") or ""
-            query = src.get("query") or ""
             snippet = src.get("snippet") or ""
             if url:
-                head = f"{i}. **{typ}:** [{title}]({url})"
+                head = f"[{i}] [{title}]({url})"
             else:
-                head = f"{i}. **{typ}:** {title}"
-            details = []
-            if tool:
-                details.append(f"tool: `{tool}`")
-            if query:
-                details.append(f"query: {truncate_text(query, 120)}")
-            if details:
-                head += " — " + "; ".join(details)
+                head = f"[{i}] {title}"
+            if self.valves.SHOW_SOURCE_TOOL_DETAILS:
+                details = []
+                if src.get("tool"):
+                    details.append(f"tool: `{src.get('tool')}`")
+                if src.get("query"):
+                    details.append(f"query: {truncate_text(src.get('query'), 100)}")
+                if details:
+                    head += " — " + "; ".join(details)
             lines.append(head)
             if snippet:
-                lines.append(f"   - {snippet}")
+                lines.append(f"   {truncate_text(snippet, self.valves.SOURCE_SNIPPET_MAX_CHARS)}")
         return "\n".join(lines)
 
     def _enrich_tool_args_with_search_plan(self, tool_name: str, args: dict[str, Any], tool: dict[str, Any], extra_params: dict[str, Any]) -> dict[str, Any]:
@@ -952,10 +1070,13 @@ class Pipe:
     def _final_request(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         return {"kind": "final_request", "messages": list(messages or [])}
 
-    async def _stream_tool_loop_result(self, result: Any, sources: Optional[list[dict[str, Any]]] = None):
-        sources = sources or []
+    async def _stream_tool_loop_result(self, result: Any, sources: Optional[list[dict[str, Any]]] = None, event_emitter=None):
+        prepared_sources = self._prepare_sources_for_references(sources or [])
+        await self._emit_openwebui_citation_events(event_emitter, prepared_sources)
+
         if isinstance(result, dict) and result.get("kind") == "final_request":
             messages = result.get("messages") or []
+            messages = self._inject_citation_context(messages, prepared_sources)
             if self.valves.STREAM_FINAL_ANSWER:
                 emitted = False
                 async for token in self._final_without_tools_stream(messages):
@@ -967,18 +1088,23 @@ class Pipe:
             else:
                 answer = await self._final_without_tools(messages)
                 yield self._sanitize_final_answer(answer or "No response produced.")
-            sources_md = self._render_tool_sources_markdown(sources)
+            sources_md = self._render_tool_sources_markdown(prepared_sources)
             if sources_md:
                 yield sources_md
             return
+
         if isinstance(result, dict) and result.get("kind") == "answer":
+            # If the model returned a final answer before the no-tools synthesis
+            # stage, we cannot reliably inject citations into the already-created
+            # text. Append numbered references at least.
             yield self._sanitize_final_answer(result.get("answer") or "No response produced.")
-            sources_md = self._render_tool_sources_markdown(sources)
+            sources_md = self._render_tool_sources_markdown(prepared_sources)
             if sources_md:
                 yield sources_md
             return
+
         yield self._sanitize_final_answer(result or "No response produced.")
-        sources_md = self._render_tool_sources_markdown(sources)
+        sources_md = self._render_tool_sources_markdown(prepared_sources)
         if sources_md:
             yield sources_md
 
@@ -996,7 +1122,8 @@ class Pipe:
             "Provide the FINAL answer now based only on the conversation and tool results above. "
             "Do not call tools. Do not output XML/JSON/tool markup. Never write <tool_call>, <function=...>, or <parameter>. "
             "If evidence is incomplete, state the limitation. "
-            "Do not create a final Sources/References section yourself; the application will append extracted sources after your answer."
+            "If a citation_map is present, cite factual claims inline with [1], [2], etc. "
+            "Do not create a final Sources/References section yourself; the application will append extracted references after your answer."
         )
         stream_messages = [*messages, {"role": "user", "content": prompt}]
         async for token in self._external_chat_completion_stream(
