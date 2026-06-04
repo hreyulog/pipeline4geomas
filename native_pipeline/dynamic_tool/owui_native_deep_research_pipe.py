@@ -1,15 +1,15 @@
 """
 title: OWUI Native Deep Research
-version: 0.1.6-tool-introspection-kb-depth
+version: 0.1.8-gis-prompt-policy
 license: MIT
 requirements: pydantic>=2.0.0, httpx>=0.27.0
 
 Native Open WebUI Pipe.
 
 Design:
-- Simple requests use ordinary direct LLM mode: no tools, no HyDE.
-- Potentially complex / research requests use a pipeline-side query planner + HyDE.
-- The tool loop uses Open WebUI builtin tools, especially builtin knowledge tools.
+- LLM request policy decides direct/tool_loop/tool_introspection; no business hardcoded routing.
+- Tool loop uses Open WebUI tools, including builtin knowledge tools and OWUI-selected GIS tools.
+- GIS/ArcGIS tools get an additional prompt based on arcgis_mcp workflow.
 - Search/query tool status shows the exact query/args used.
 - Weak/generic tool queries are replaced with the formulated standalone/HyDE query.
 """
@@ -127,7 +127,7 @@ class Pipe:
         MIN_DOMAIN_KEYWORD_HITS: int = Field(default=2)
 
         # Open WebUI tools.
-        ENABLE_REGULAR_TOOLS: bool = Field(default=False)
+        ENABLE_REGULAR_TOOLS: bool = Field(default=True)
         AVAILABLE_TOOL_IDS: str = Field(default="")
         EXCLUDED_TOOL_IDS: str = Field(default="")
         ENABLE_BUILTIN_TOOLS: bool = Field(default=True)
@@ -149,6 +149,26 @@ class Pipe:
         ENABLE_AUTOMATION_TOOLS: bool = Field(default=False)
         ENABLE_IMAGE_TOOLS: bool = Field(default=False)
 
+        # GIS/ArcGIS MCP prompt support. Regular tools are enabled so OWUI-selected GIS tools can load.
+        ENABLE_GIS_TOOL_PROMPT: bool = Field(default=True)
+        GIS_TOOL_PROMPT_ONLY_WHEN_TOOLS_PRESENT: bool = Field(default=True)
+        GIS_TOOL_NAME_HINTS: str = Field(default="gis,arcgis,mcp,mcpgis,map,layer,project,datacube")
+        SHOW_GIS_PROMPT_STATUS: bool = Field(default=True)
+        GIS_TOOL_PROMPT: str = Field(
+            default=(
+                "You are also a GIS/ArcGIS research agent when GIS tools are available. "
+                "Use GIS tools according to the arcgis_mcp workflow: first identify relevant projects, then inspect project summaries, layers, attachments, and feature/attribute data before drawing conclusions.\n"
+                "Typical GIS workflow:\n"
+                "1. If the user names an area/object, find the closest project id/name. For Лекын-Талбейская, likely projects include LekynTalbey or lekyn_new_data if available.\n"
+                "2. Do not stop at list_projects/project metadata. Metadata only proves that a project exists; it is not enough for geological interpretation.\n"
+                "3. After selecting a project, call tools that summarize the project and layers, e.g. get_project_summary/list layer tools with project_id.\n"
+                "4. Inspect layers relevant to geology: lithology/geology, faults/structures, geochemistry/anomalies, geophysics, wells, drilling, licenses, 3D layers, attachments.\n"
+                "5. For layer-level questions, query actual features/attributes/geometries when tools allow it. Report project_id, layer names, feature ids/attributes, CRS/extent, attachments, and limitations.\n"
+                "6. For geospatial conclusions, distinguish: project metadata, layer metadata, feature attributes, and interpreted evidence. Never treat metadata-only responses as full GIS analysis.\n"
+                "7. If GIS access is limited to summaries or metadata, say that clearly and recommend the next specific GIS tool call/layer to inspect."
+            )
+        )
+
         ENABLE_UI_STATUS_EVENTS: bool = Field(default=True)
         DEBUG_PRINTS: bool = Field(default=True)
         REMOVE_PATHOLOGICAL_REPETITION: bool = Field(default=True)
@@ -158,7 +178,7 @@ class Pipe:
             default=(
                 "You are OWUI Native Deep Research, a tool-using research assistant inside Open WebUI.\n\n"
                 "For simple greetings, translations, rewrites, or general questions that do not require internal/external data, answer directly without tools.\n"
-                "For complex research requests, use available builtin tools autonomously.\n"
+                "For complex research requests, use available tools autonomously. If GIS/ArcGIS tools are available, follow the GIS/ArcGIS MCP prompt that may be provided below.\n"
                 "Do not rely on chat-attached Knowledge/files or pre-injected RAG context. If internal/fund/knowledge-base data is needed, use builtin knowledge tools directly.\n"
                 "Prefer knowledge tools such as list_knowledge_bases, query_knowledge_bases, search_knowledge_files, query_knowledge_files, view_knowledge_file. Stop once enough evidence is gathered.\n"
                 "When calling search/query tools, always pass an explicit domain query. Never call tools with vague instructions like 'search the database', 'поищи в базе', or only an object name if a better Search Plan is available.\n"
@@ -175,7 +195,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.1.7", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.1.8", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -254,6 +274,12 @@ class Pipe:
         if self.valves.BUILTIN_KNOWLEDGE_TOOLS_ONLY:
             await self._emit(__event_emitter__, "📚 Knowledge mode: builtin knowledge tools only; chat attachments are ignored", done=False)
 
+        gis_prompt = self._build_gis_tool_prompt(tool_names)
+        extra_params["__gis_tool_prompt__"] = gis_prompt
+        if gis_prompt and self.valves.SHOW_GIS_PROMPT_STATUS:
+            gis_names = [n for n in tool_names if self._is_gis_tool_name(n)]
+            await self._emit(__event_emitter__, f"🗺️ GIS tool prompt enabled for {len(gis_names)} GIS-like tool(s)", done=False)
+
         if self.valves.ANSWER_TOOL_INTROSPECTION_DETERMINISTICALLY and request_policy.get("mode") == "tool_introspection":
             await self._emit(__event_emitter__, "🧰 Request policy: tool introspection; answering from loaded OWUI tool registry", done=False)
             yield self._answer_tool_introspection(tool_names, tools_dict)
@@ -285,6 +311,27 @@ class Pipe:
 
         yield self._sanitize_final_answer(answer or "No response produced.")
         await self._emit(__event_emitter__, f"✅ Native tool loop finished in {time.time() - started:.1f}s", done=True)
+
+    def _is_gis_tool_name(self, name: str) -> bool:
+        hints = [h.strip().lower() for h in str(self.valves.GIS_TOOL_NAME_HINTS or "").split(",") if h.strip()]
+        n = str(name or "").lower()
+        return any(h in n for h in hints)
+
+    def _build_gis_tool_prompt(self, tool_names: list[str]) -> str:
+        if not self.valves.ENABLE_GIS_TOOL_PROMPT:
+            return ""
+        gis_tools = [n for n in (tool_names or []) if self._is_gis_tool_name(n)]
+        if self.valves.GIS_TOOL_PROMPT_ONLY_WHEN_TOOLS_PRESENT and not gis_tools:
+            return ""
+        tool_line = ", ".join(gis_tools[:40]) if gis_tools else "No GIS-like tool names detected; use this only if GIS tools appear later."
+        return (
+            "<gis_arcgis_mcp_prompt>\n"
+            "Available GIS-like tools detected: " + tool_line + "\n\n"
+            + str(self.valves.GIS_TOOL_PROMPT).strip() + "\n"
+            "When using GIS tools, prefer actual project/layer/feature evidence over metadata. "
+            "If only project metadata is available, do not claim a full GIS analysis was performed.\n"
+            "</gis_arcgis_mcp_prompt>"
+        )
 
     async def _classify_request_policy(self, *, query: str, messages: list[dict[str, Any]], event_emitter) -> dict[str, Any]:
         """LLM-based request policy. Replaces hardcoded keyword intent routing.
@@ -459,7 +506,7 @@ class Pipe:
         return len(ta & tb) / max(1, min(len(ta), len(tb)))
 
     async def _run_native_tool_loop(self, *, messages: list[dict[str, Any]], tools_dict: dict[str, Any], extra_params: dict[str, Any], event_emitter) -> str:
-        current_messages = self._build_agent_messages(messages, search_plan=extra_params.get("__search_plan__"))
+        current_messages = self._build_agent_messages(messages, search_plan=extra_params.get("__search_plan__"), gis_tool_prompt=extra_params.get("__gis_tool_prompt__"))
         tools_param = self._build_openai_tools_param(tools_dict)
         executed_signatures: dict[str, int] = {}
         informative_seen = False
@@ -540,7 +587,7 @@ class Pipe:
         current_messages.append({"role": "user", "content": "Maximum tool iterations reached. Provide the final answer now without tools."})
         return await self._final_without_tools(current_messages, tools_dict=tools_dict, extra_params=extra_params, event_emitter=event_emitter)
 
-    def _build_agent_messages(self, messages: list[dict[str, Any]], search_plan: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
+    def _build_agent_messages(self, messages: list[dict[str, Any]], search_plan: Optional[dict[str, Any]] = None, gis_tool_prompt: Optional[str] = None) -> list[dict[str, Any]]:
         system = self.valves.SYSTEM_PROMPT.strip()
         if search_plan:
             system += "\n\n" + self._format_search_plan_for_prompt(search_plan)
