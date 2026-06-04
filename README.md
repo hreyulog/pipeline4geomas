@@ -13,7 +13,7 @@ The repository keeps only the current canonical pipeline files in the working tr
   Native Open WebUI Pipe implementation using built-in Open WebUI pipe/function behavior. Current version: `0.0.6-native-followup-routing`.
 
 - `native_pipeline/dynamic_tool/owui_native_deep_research_pipe.py`  
-  Native Open WebUI Pipe implementation with a dynamic tool loop. Current version: `0.1.4-query-planner-hyde`.
+  Native Open WebUI Pipe implementation with a dynamic tool loop, Open WebUI tool discovery, MCP/GIS integration, and REST-agent fallback behavior. Current version: `0.3.3-rest-agents-as-native-tools`.
 
 ## Version History
 
@@ -21,7 +21,7 @@ Each historical source snapshot was committed as a separate version step:
 
 - External pipeline: `0.1.0` through `0.1.9`
 - Native pipeline: `v001` through `v006`
-- Dynamic tool pipeline: `v007`, `v008`, and `v010` through `v014`
+- Dynamic tool pipeline: `v007`, `v008`, `v010` through `v015`, `v017` through `v022`, `v024` through `v031`, and `v033`
 
 Use Git history to inspect or restore a specific version, for example:
 
