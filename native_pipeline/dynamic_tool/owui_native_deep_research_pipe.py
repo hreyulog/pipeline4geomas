@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research
-version: 0.2.0-all-tools-visible
+version: 0.2.1-sources-append
 license: MIT
 requirements: pydantic>=2.0.0, httpx>=0.27.0
 
@@ -12,6 +12,7 @@ Design:
 - GIS/ArcGIS tools get an additional prompt based on arcgis_mcp workflow.
 - Search/query tool status shows the exact query/args used.
 - Weak/generic tool queries are replaced with the formulated standalone/HyDE query.
+- Tool results are scanned for source/citation metadata and a deterministic Sources section is appended.
 """
 
 import ast
@@ -70,6 +71,11 @@ class Pipe:
         FINAL_MAX_TOKENS: int = Field(default=2048)
         STREAM_FINAL_ANSWER: bool = Field(default=True, description="Stream the final no-tools answer token by token after tool calls finish.")
         STREAM_DIRECT_ANSWER: bool = Field(default=True, description="Stream direct/simple answers token by token.")
+        APPEND_TOOL_SOURCES: bool = Field(default=True, description="Append deterministic Sources extracted from tool results after final answer.")
+        SOURCE_MAX_ITEMS: int = Field(default=12)
+        SOURCE_SNIPPET_MAX_CHARS: int = Field(default=360)
+        SOURCE_TITLE_MAX_CHARS: int = Field(default=160)
+        SOURCE_DEDUP_BY_TITLE_URL: bool = Field(default=True)
         QUERY_PLANNER_MAX_TOKENS: int = Field(default=768)
 
         MAX_ITERATIONS: int = Field(default=5)
@@ -188,7 +194,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.2.0", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "tool_visibility": "all_loaded_tools"})
+        self._debug("initialized", {"version": "0.2.1", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "tool_visibility": "all_loaded_tools"})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -255,6 +261,7 @@ class Pipe:
             "__messages__": messages,
             "__files__": [] if self.valves.IGNORE_ATTACHED_CHAT_FILES else ((__files__ or body.get("files", [])) if isinstance(body, dict) else (__files__ or [])),
             "__request_policy__": request_policy,
+            "__tool_sources__": [],
         }
 
         tools_dict = await self._load_tools(
@@ -317,7 +324,7 @@ class Pipe:
             yield f"Native tool loop failed: {type(exc).__name__}: {exc}"
             return
 
-        async for chunk in self._stream_tool_loop_result(result):
+        async for chunk in self._stream_tool_loop_result(result, extra_params.get("__tool_sources__", [])):
             yield chunk
         await self._emit(__event_emitter__, f"✅ Native tool loop finished in {time.time() - started:.1f}s", done=True)
 
@@ -620,7 +627,8 @@ class Pipe:
         prompt = (
             "Provide the FINAL answer now based only on the conversation and tool results above. "
             "Do not call tools. Do not output XML/JSON/tool markup. Never write <tool_call>, <function=...>, or <parameter>. "
-            "If evidence is incomplete, state the limitation."
+            "If evidence is incomplete, state the limitation. "
+            "Do not create a final Sources/References section yourself; the application will append extracted sources after your answer."
         )
         response = await self._external_chat_completion(messages=[*messages, {"role": "user", "content": prompt}], tools_param=None, use_tools=False, max_tokens=self.valves.FINAL_MAX_TOKENS)
         content = self._first_message_from_completion(response).get("content") or ""
@@ -701,11 +709,174 @@ class Pipe:
                     pass
                 result = await self._maybe_await(fn(**args))
             text = self._stringify(result)
+            self._collect_tool_sources(tool_name, args, result, text, extra_params)
             await self._emit(event_emitter, f"✅ Tool finished: {tool_name}", done=False)
             return {"tool_call_id": tool_call_id, "content": text}
         except Exception as exc:
             await self._emit(event_emitter, f"❌ Tool failed: {tool_name}: {exc}", done=False)
             return {"tool_call_id": tool_call_id, "content": f"Error executing {tool_name}: {exc}"}
+
+    def _collect_tool_sources(self, tool_name: str, args: dict[str, Any], raw_result: Any, text_result: str, extra_params: dict[str, Any]) -> None:
+        if not self.valves.APPEND_TOOL_SOURCES:
+            return
+        bucket = extra_params.get("__tool_sources__")
+        if not isinstance(bucket, list):
+            return
+        extracted = self._extract_sources_from_tool_result(tool_name, args, raw_result, text_result)
+        if extracted:
+            bucket.extend(extracted)
+        elif self._tool_result_is_informative(text_result, tool_name=tool_name) and self._is_source_bearing_tool(tool_name):
+            # Fallback provenance when a tool returns plain text with no explicit metadata.
+            query = self._extract_query_preview_from_args(args)
+            title = f"{tool_name}" + (f" — {truncate_text(query, 80)}" if query else "")
+            bucket.append({
+                "type": self._source_type_for_tool(tool_name),
+                "title": title,
+                "url": "",
+                "tool": tool_name,
+                "query": query,
+                "snippet": truncate_text(text_result, self.valves.SOURCE_SNIPPET_MAX_CHARS),
+            })
+
+    def _is_source_bearing_tool(self, tool_name: str) -> bool:
+        n = str(tool_name or "").lower()
+        return any(k in n for k in ["knowledge", "web", "search", "query", "file", "view", "gis", "arcgis", "map", "layer", "project"])
+
+    def _source_type_for_tool(self, tool_name: str) -> str:
+        n = str(tool_name or "").lower()
+        if "knowledge" in n or "file" in n:
+            return "Knowledge"
+        if "web" in n or "url" in n:
+            return "Web"
+        if any(k in n for k in ["gis", "arcgis", "map", "layer", "project"]):
+            return "GIS"
+        return "Tool"
+
+    def _extract_sources_from_tool_result(self, tool_name: str, args: dict[str, Any], raw_result: Any, text_result: str) -> list[dict[str, Any]]:
+        data = raw_result
+        if isinstance(data, str):
+            parsed = self._try_parse_json_text(data)
+            if parsed is not None:
+                data = parsed
+        elif data is None and isinstance(text_result, str):
+            parsed = self._try_parse_json_text(text_result)
+            if parsed is not None:
+                data = parsed
+        candidates: list[dict[str, Any]] = []
+        self._walk_source_candidates(data, candidates, depth=0)
+        query = self._extract_query_preview_from_args(args)
+        sources: list[dict[str, Any]] = []
+        for item in candidates:
+            src = self._normalize_source_candidate(item, tool_name, query)
+            if src:
+                sources.append(src)
+        return self._dedupe_sources(sources)[: max(1, int(self.valves.SOURCE_MAX_ITEMS))]
+
+    def _try_parse_json_text(self, text: str) -> Any:
+        if not isinstance(text, str):
+            return None
+        t = text.strip()
+        if not t or t[0] not in "[{":
+            return None
+        try:
+            return json.loads(t)
+        except Exception:
+            return None
+
+    def _walk_source_candidates(self, value: Any, out: list[dict[str, Any]], depth: int = 0) -> None:
+        if depth > 6:
+            return
+        if isinstance(value, list):
+            for item in value[:80]:
+                self._walk_source_candidates(item, out, depth + 1)
+            return
+        if not isinstance(value, dict):
+            return
+        lower_keys = {str(k).lower(): k for k in value.keys()}
+        source_like_keys = {
+            "title", "name", "source", "filename", "file_name", "document", "document_name", "collection_name",
+            "knowledge_name", "url", "link", "id", "file_id", "knowledge_id", "content", "text", "snippet"
+        }
+        if any(k in lower_keys for k in source_like_keys):
+            # Avoid tiny dicts that are merely parameters, but keep anything with a source/title/content-ish field.
+            if any(k in lower_keys for k in ["title", "name", "source", "filename", "file_name", "url", "link", "content", "text", "snippet", "document_name"]):
+                out.append(value)
+        for key, child in value.items():
+            if str(key).lower() in {"results", "sources", "citations", "documents", "files", "items", "data", "metadatas", "metadata", "records", "chunks"}:
+                self._walk_source_candidates(child, out, depth + 1)
+
+    def _normalize_source_candidate(self, item: dict[str, Any], tool_name: str, query: str) -> Optional[dict[str, Any]]:
+        if not isinstance(item, dict):
+            return None
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        def first(*keys: str) -> str:
+            for key in keys:
+                if key in item and item.get(key) not in (None, ""):
+                    return str(item.get(key))
+                if key in meta and meta.get(key) not in (None, ""):
+                    return str(meta.get(key))
+            return ""
+        title = first("title", "name", "source", "filename", "file_name", "document_name", "document", "collection_name", "knowledge_name")
+        url = first("url", "link", "href", "source_url")
+        sid = first("id", "file_id", "document_id", "knowledge_id", "collection_id")
+        content = first("content", "text", "snippet", "description", "page_content")
+        if not title:
+            if url:
+                title = url
+            elif sid:
+                title = sid
+            else:
+                return None
+        return {
+            "type": self._source_type_for_tool(tool_name),
+            "title": truncate_text(title, self.valves.SOURCE_TITLE_MAX_CHARS),
+            "url": url,
+            "id": sid,
+            "tool": tool_name,
+            "query": query,
+            "snippet": truncate_text(content, self.valves.SOURCE_SNIPPET_MAX_CHARS) if content else "",
+        }
+
+    def _dedupe_sources(self, sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        seen = set()
+        out = []
+        for s in sources or []:
+            key = (s.get("url") or "", s.get("title") or "", s.get("id") or "") if self.valves.SOURCE_DEDUP_BY_TITLE_URL else json.dumps(s, ensure_ascii=False, sort_keys=True)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(s)
+        return out
+
+    def _render_tool_sources_markdown(self, sources: list[dict[str, Any]]) -> str:
+        if not self.valves.APPEND_TOOL_SOURCES or not sources:
+            return ""
+        sources = self._dedupe_sources(sources)[: max(1, int(self.valves.SOURCE_MAX_ITEMS))]
+        if not sources:
+            return ""
+        lines = ["\n\n---\n## Sources"]
+        for i, src in enumerate(sources, 1):
+            typ = src.get("type") or "Source"
+            title = src.get("title") or src.get("tool") or f"Source {i}"
+            url = src.get("url") or ""
+            tool = src.get("tool") or ""
+            query = src.get("query") or ""
+            snippet = src.get("snippet") or ""
+            if url:
+                head = f"{i}. **{typ}:** [{title}]({url})"
+            else:
+                head = f"{i}. **{typ}:** {title}"
+            details = []
+            if tool:
+                details.append(f"tool: `{tool}`")
+            if query:
+                details.append(f"query: {truncate_text(query, 120)}")
+            if details:
+                head += " — " + "; ".join(details)
+            lines.append(head)
+            if snippet:
+                lines.append(f"   - {snippet}")
+        return "\n".join(lines)
 
     def _enrich_tool_args_with_search_plan(self, tool_name: str, args: dict[str, Any], tool: dict[str, Any], extra_params: dict[str, Any]) -> dict[str, Any]:
         args = dict(args or {})
@@ -781,7 +952,8 @@ class Pipe:
     def _final_request(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         return {"kind": "final_request", "messages": list(messages or [])}
 
-    async def _stream_tool_loop_result(self, result: Any):
+    async def _stream_tool_loop_result(self, result: Any, sources: Optional[list[dict[str, Any]]] = None):
+        sources = sources or []
         if isinstance(result, dict) and result.get("kind") == "final_request":
             messages = result.get("messages") or []
             if self.valves.STREAM_FINAL_ANSWER:
@@ -795,11 +967,20 @@ class Pipe:
             else:
                 answer = await self._final_without_tools(messages)
                 yield self._sanitize_final_answer(answer or "No response produced.")
+            sources_md = self._render_tool_sources_markdown(sources)
+            if sources_md:
+                yield sources_md
             return
         if isinstance(result, dict) and result.get("kind") == "answer":
             yield self._sanitize_final_answer(result.get("answer") or "No response produced.")
+            sources_md = self._render_tool_sources_markdown(sources)
+            if sources_md:
+                yield sources_md
             return
         yield self._sanitize_final_answer(result or "No response produced.")
+        sources_md = self._render_tool_sources_markdown(sources)
+        if sources_md:
+            yield sources_md
 
     async def _direct_answer_stream(self, messages: list[dict[str, Any]]):
         async for token in self._external_chat_completion_stream(
@@ -814,7 +995,8 @@ class Pipe:
         prompt = (
             "Provide the FINAL answer now based only on the conversation and tool results above. "
             "Do not call tools. Do not output XML/JSON/tool markup. Never write <tool_call>, <function=...>, or <parameter>. "
-            "If evidence is incomplete, state the limitation."
+            "If evidence is incomplete, state the limitation. "
+            "Do not create a final Sources/References section yourself; the application will append extracted sources after your answer."
         )
         stream_messages = [*messages, {"role": "user", "content": prompt}]
         async for token in self._external_chat_completion_stream(
