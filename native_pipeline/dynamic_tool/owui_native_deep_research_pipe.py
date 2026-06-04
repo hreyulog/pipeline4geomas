@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.2.7-mcp-integrated
+version: 0.2.8-stable-mcp-citations
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe version. Do not upload the mixin patch by itself.
@@ -13,6 +13,9 @@ What this version does:
 - Discovers GIS/ArcGIS tools directly from MCP servers via tools/list.
 - Falls back to basic GIS REST tools if MCP discovery fails but /list_projects exists.
 - Runs a native OpenAI-style tool loop against an external OpenAI-compatible LLM.
+- Restores citation source collection/events and inline [1] citation context.
+- Stops earlier after useful content-level evidence to avoid repeated KB loops.
+- Uses Linux-friendly GIS defaults such as 172.17.0.1:10002.
 """
 
 import ast
@@ -46,7 +49,7 @@ class Pipe:
         LLM_API_KEY: str = Field(default="EMPTY")
         LLM_MODEL: str = Field(default="Qwen/Qwen3.5-35B-A3B-GPTQ-Int4")
         LLM_TEMPERATURE: float = Field(default=0.15)
-        MAX_ITERATIONS: int = Field(default=6)
+        MAX_ITERATIONS: int = Field(default=4)
         STREAM_FINAL_ANSWER: bool = Field(default=True)
         IGNORE_ATTACHED_CHAT_FILES: bool = Field(default=True)
         AVAILABLE_TOOL_IDS: str = Field(default="", description="Optional comma-separated regular tool IDs. Empty = use metadata['tool_ids'].")
@@ -54,7 +57,7 @@ class Pipe:
         # Needed if you want fallback OWUI web endpoint or REST GIS fallback.
         OWUI_BASE_URL: str = Field(default="http://87.228.65.110:8503")
         OWUI_SERVICE_TOKEN: str = Field(default="", description="Bearer token for fallback OWUI web search API. Optional if using builtin search_web.")
-        GIS_BASE_URL: str = Field(default="http://host.docker.internal:10002")
+        GIS_BASE_URL: str = Field(default="http://172.17.0.1:10002")
         DEBUG_PRINTS: bool = Field(default=True)
 
         _INTERNAL_DEFAULTS: ClassVar[dict[str, Any]] = {
@@ -67,16 +70,16 @@ class Pipe:
                 "If GIS/ArcGIS tools are available, use the GIS workflow: identify project, inspect project summary/layers, then query feature/attribute/attachment data when available. "
                 "Do not stop at project metadata if the user asks for geospatial interpretation.\n"
                 "When you need a tool, use native tool calls only. Never print <tool_call> blocks in the final answer.\n"
-                "If evidence is incomplete or a tool is unavailable, say so explicitly. Answer in the user's language."
+                "Do not use notes, memory, tasks, automations, calendar, or image tools unless the user explicitly asks for those capabilities; for research prefer knowledge, web, and GIS tools. If citation numbers are provided, cite factual claims inline with [1], [2]. If evidence is incomplete or a tool is unavailable, say so explicitly. Answer in the user's language."
             ),
             # Tool loop guardrails
             "MAX_SAME_TOOL_SIGNATURE_CALLS": 1,
-            "FORCE_FINAL_AFTER_INFORMATIVE_ROUND": False,
+            "FORCE_FINAL_AFTER_INFORMATIVE_ROUND": True,
             "TOOL_RESULT_MAX_CHARS": 14000,
             "MIN_INFORMATIVE_TOOL_CHARS": 80,
             # MCP discovery
             "ENABLE_MCP_TOOL_DISCOVERY": True,
-            "MCP_SERVER_URLS": "http://host.docker.internal:10002,http://127.0.0.1:10002",
+            "MCP_SERVER_URLS": "http://gis-mcp-server:8000,http://172.17.0.1:10002,http://127.0.0.1:10002",
             "MCP_TIMEOUT_SECONDS": 30.0,
             "MCP_TOOL_PREFIX": "mcp",
             "MCP_TRY_PATHS": "/mcp,/,/message,/messages",
@@ -85,6 +88,10 @@ class Pipe:
             "INJECT_FALLBACK_WEB_TOOL": True,
             "INJECT_FALLBACK_GIS_REST_TOOLS": True,
             "ENABLE_UI_STATUS_EVENTS": True,
+            "COLLECT_TOOL_SOURCES": True,
+            "EMIT_OPENWEBUI_CITATION_EVENTS": True,
+            "USE_INLINE_NUMERIC_CITATIONS": True,
+            "SOURCE_MAX_ITEMS": 8,
         }
 
         def __getattr__(self, name: str) -> Any:
@@ -97,7 +104,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.2.7", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.2.8", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -144,6 +151,7 @@ class Pipe:
             "__oauth_token__": __oauth_token__,
             "__messages__": messages,
             "__files__": [] if self.valves.IGNORE_ATTACHED_CHAT_FILES else ((__files__ or body.get("files", [])) if isinstance(body, dict) else (__files__ or [])),
+            "__tool_sources__": [],
         }
 
         tools_dict = await self._load_tools(
@@ -171,16 +179,21 @@ class Pipe:
             return
 
         if isinstance(result, dict) and result.get("kind") == "final_request":
+            prepared_sources = self._prepare_sources(extra_params.get("__tool_sources__") or [])
+            if prepared_sources:
+                await self._emit(__event_emitter__, f"🔖 Citation sources prepared: {len(prepared_sources)}", done=False)
+                await self._emit_openwebui_citations(__event_emitter__, prepared_sources)
+            final_messages = self._inject_citation_context(result.get("messages") or [], prepared_sources)
             if self.valves.STREAM_FINAL_ANSWER:
                 emitted = False
-                async for chunk in self._final_without_tools_stream(result.get("messages") or []):
+                async for chunk in self._final_without_tools_stream(final_messages):
                     emitted = True
                     yield chunk
                 if not emitted:
-                    answer = await self._final_without_tools(result.get("messages") or [])
+                    answer = await self._final_without_tools(final_messages)
                     yield answer or "No response produced."
             else:
-                answer = await self._final_without_tools(result.get("messages") or [])
+                answer = await self._final_without_tools(final_messages)
                 yield answer or "No response produced."
         else:
             yield str(result or "No response produced.")
@@ -444,6 +457,7 @@ class Pipe:
         current_messages = self._build_agent_messages(messages)
         tools_param = self._build_openai_tools_param(tools_dict)
         executed: dict[str, int] = {}
+        useful_content_tool_seen = False
 
         for iteration in range(1, max(1, int(self.valves.MAX_ITERATIONS)) + 1):
             await self._emit(event_emitter, f"🔁 Tool loop iteration {iteration}/{self.valves.MAX_ITERATIONS}", done=False)
@@ -473,7 +487,15 @@ class Pipe:
             current_messages.append({"role": "assistant", "content": content, "tool_calls": filtered})
             for tc in filtered:
                 result = await self._execute_tool_call(tc, tools_dict, extra_params, event_emitter)
-                current_messages.append({"role": "tool", "tool_call_id": result["tool_call_id"], "content": self._compact_tool_result(result["content"])})
+                tool_name = result.get("tool_name", "")
+                content_text = result.get("content", "")
+                if self._is_content_evidence_tool(tool_name) and len(str(content_text)) >= getattr(self.valves, "MIN_INFORMATIVE_TOOL_CHARS", 80):
+                    useful_content_tool_seen = True
+                current_messages.append({"role": "tool", "tool_call_id": result["tool_call_id"], "content": self._compact_tool_result(content_text)})
+
+            if useful_content_tool_seen and getattr(self.valves, "FORCE_FINAL_AFTER_INFORMATIVE_ROUND", True):
+                current_messages.append({"role": "user", "content": "You have collected content-level evidence. Stop searching and provide the final answer now with inline citations if citation numbers are provided."})
+                return {"kind": "final_request", "messages": current_messages}
 
         current_messages.append({"role": "user", "content": "Maximum tool iterations reached. Provide the best final answer from the tool results so far."})
         return {"kind": "final_request", "messages": current_messages}
@@ -488,7 +510,7 @@ class Pipe:
         args = self._parse_tool_args(func.get("arguments", "{}"))
         tool = tools_dict.get(tool_name)
         if not tool:
-            return {"tool_call_id": tool_call_id, "content": f"Tool {tool_name!r} not found"}
+            return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": f"Tool {tool_name!r} not found"}
         spec = tool.get("spec") or {}
         props = ((spec.get("parameters") or {}).get("properties") or {}) if isinstance(spec, dict) else {}
         if props:
@@ -510,21 +532,132 @@ class Pipe:
                 except Exception:
                     pass
                 result = await self._maybe_await(fn(**args))
+            text_result = self._stringify(result)
+            self._collect_sources(tool_name, args, result, text_result, extra_params)
             await self._emit(event_emitter, f"✅ Tool finished: {tool_name}", done=False)
-            return {"tool_call_id": tool_call_id, "content": self._stringify(result)}
+            return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": text_result}
         except Exception as exc:
             await self._emit(event_emitter, f"❌ Tool failed: {tool_name}: {type(exc).__name__}: {exc}", done=False)
-            return {"tool_call_id": tool_call_id, "content": f"Error executing {tool_name}: {type(exc).__name__}: {exc}"}
+            return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": f"Error executing {tool_name}: {type(exc).__name__}: {exc}"}
+
+    def _is_content_evidence_tool(self, tool_name: str) -> bool:
+        n = str(tool_name or "").lower()
+        metadata_only = ["list_knowledge", "search_knowledge_bases", "query_knowledge_bases"]
+        if any(x in n for x in metadata_only):
+            return False
+        return any(x in n for x in ["knowledge_files", "view_knowledge", "view_file", "fetch", "web", "gis", "arcgis", "layer", "project"])
+
+    def _collect_sources(self, tool_name: str, args: dict[str, Any], raw: Any, text: str, extra_params: dict[str, Any]) -> None:
+        if not getattr(self.valves, "COLLECT_TOOL_SOURCES", True):
+            return
+        bucket = extra_params.get("__tool_sources__")
+        if not isinstance(bucket, list):
+            return
+        parsed = raw
+        if isinstance(parsed, str):
+            try:
+                parsed = json.loads(parsed)
+            except Exception:
+                parsed = None
+        candidates = []
+        self._walk_source_dicts(parsed, candidates)
+        query = self._query_from_args(args)
+        for item in candidates[:20]:
+            src = self._normalize_source(item, tool_name, query)
+            if src:
+                bucket.append(src)
+        if not candidates and self._is_content_evidence_tool(tool_name) and text:
+            bucket.append({"tool": tool_name, "title": tool_name + (f" — {truncate_text(query, 80)}" if query else ""), "snippet": truncate_text(text, 300), "url": ""})
+
+    def _walk_source_dicts(self, obj: Any, out: list, depth: int = 0) -> None:
+        if depth > 6:
+            return
+        if isinstance(obj, list):
+            for x in obj[:80]:
+                self._walk_source_dicts(x, out, depth + 1)
+        elif isinstance(obj, dict):
+            keys = {str(k).lower() for k in obj.keys()}
+            if keys & {"title", "name", "source", "filename", "file_name", "document_name", "url", "link", "content", "text", "snippet"}:
+                out.append(obj)
+            for k, v in obj.items():
+                if str(k).lower() in {"results", "sources", "citations", "documents", "files", "items", "data", "metadata", "chunks"}:
+                    self._walk_source_dicts(v, out, depth + 1)
+
+    def _normalize_source(self, item: dict, tool_name: str, query: str) -> Optional[dict[str, str]]:
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        def first(*keys):
+            for k in keys:
+                if item.get(k): return str(item.get(k))
+                if meta.get(k): return str(meta.get(k))
+            return ""
+        title = first("title", "name", "source", "filename", "file_name", "document_name", "document", "collection_name")
+        url = first("url", "link", "href", "source_url")
+        snippet = first("content", "text", "snippet", "description", "page_content")
+        sid = first("id", "file_id", "document_id", "knowledge_id")
+        if not title:
+            title = url or sid
+        if not title:
+            return None
+        return {"tool": tool_name, "title": truncate_text(title, 140), "url": url, "snippet": truncate_text(snippet, 300), "query": query}
+
+    def _prepare_sources(self, sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        seen = set(); out = []
+        # Prefer file/content sources over knowledge-base metadata.
+        def is_metadata(src):
+            t = str(src.get("tool", "")).lower()
+            return "knowledge_bases" in t or "list_knowledge" in t
+        has_content = any(not is_metadata(s) for s in sources)
+        for s in sources:
+            if has_content and is_metadata(s):
+                continue
+            key = (s.get("url") or "", s.get("title") or "", s.get("snippet") or "")
+            if key in seen:
+                continue
+            seen.add(key)
+            s2 = dict(s); s2["ref_id"] = len(out) + 1
+            out.append(s2)
+            if len(out) >= getattr(self.valves, "SOURCE_MAX_ITEMS", 8):
+                break
+        return out
+
+    def _inject_citation_context(self, messages: list[dict[str, Any]], sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not sources:
+            return messages
+        lines = ["Use these citation numbers for inline citations. Do not create a Sources section."]
+        for s in sources:
+            line = f"[{s['ref_id']}] {s.get('title','Source')}"
+            if s.get("snippet"):
+                line += " — " + truncate_text(s.get("snippet"), 360)
+            lines.append(line)
+        return [*messages, {"role": "user", "content": "\n".join(lines)}]
+
+    async def _emit_openwebui_citations(self, emitter, sources: list[dict[str, Any]]) -> None:
+        if not getattr(self.valves, "EMIT_OPENWEBUI_CITATION_EVENTS", True) or not emitter:
+            return
+        for s in sources:
+            try:
+                title = s.get("title") or "Source"
+                url = s.get("url") or ""
+                snippet = s.get("snippet") or title
+                await emitter({"type": "citation", "data": {"document": [snippet], "metadata": [{"source": title, "url": url, "ref_id": s.get("ref_id")}], "source": {"name": title, "url": url} if url else {"name": title}}})
+            except Exception as exc:
+                self._debug("citation_event_failed", f"{type(exc).__name__}: {exc}")
+
+    def _query_from_args(self, args: dict[str, Any]) -> str:
+        for k in ["query", "q", "search_query", "text", "prompt"]:
+            if k in (args or {}):
+                return str(args.get(k) or "")
+        return ""
 
     # ------------------------- LLM calls -------------------------
 
     async def _final_without_tools(self, messages: list[dict[str, Any]]) -> str:
-        prompt = "Provide the final answer now. Do not call tools and do not output tool markup."
+        prompt = "Provide the final answer now. Do not call tools and do not output tool markup. If citation numbers are provided, cite factual claims inline with [1], [2]."
         response = await self._external_chat_completion(messages=[*messages, {"role": "user", "content": prompt}], tools_param=None, use_tools=False, max_tokens=getattr(self.valves, "FINAL_MAX_TOKENS", 2048))
         return str(self._first_message_from_completion(response).get("content") or "")
 
     async def _final_without_tools_stream(self, messages: list[dict[str, Any]]):
-        prompt = "Provide the final answer now. Do not call tools and do not output tool markup."
+        prompt = "Provide the final answer now. Do not call tools and do not output tool markup. If citation numbers are provided, cite factual claims inline with [1], [2]."
         async for token in self._external_chat_completion_stream(messages=[*messages, {"role": "user", "content": prompt}], tools_param=None, use_tools=False, max_tokens=getattr(self.valves, "FINAL_MAX_TOKENS", 2048)):
             yield token
 
