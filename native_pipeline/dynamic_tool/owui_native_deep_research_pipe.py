@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research
-version: 0.2.4-simplified-config
+version: 0.2.5-citation-events-restored
 license: MIT
 requirements: pydantic>=2.0.0, httpx>=0.27.0
 
@@ -102,6 +102,7 @@ class Pipe:
 
             # Citations: use Open WebUI citation events; do not append Markdown Sources.
             "APPEND_TOOL_SOURCES": False,
+            "COLLECT_TOOL_SOURCES": True,
             "USE_INLINE_NUMERIC_CITATIONS": True,
             "EMIT_OPENWEBUI_CITATION_EVENTS": True,
             "REFERENCES_HEADING": "## References",
@@ -197,7 +198,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.2.4", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "tool_visibility": "all_loaded_tools"})
+        self._debug("initialized", {"version": "0.2.5", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "tool_visibility": "all_loaded_tools"})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -721,7 +722,11 @@ class Pipe:
             return {"tool_call_id": tool_call_id, "content": f"Error executing {tool_name}: {exc}"}
 
     def _collect_tool_sources(self, tool_name: str, args: dict[str, Any], raw_result: Any, text_result: str, extra_params: dict[str, Any]) -> None:
-        if not self.valves.APPEND_TOOL_SOURCES:
+        # Source collection must be independent from visible Markdown rendering.
+        # APPEND_TOOL_SOURCES=False only means "do not append a ## Sources block";
+        # we still collect tool provenance so OpenWebUI citation events and inline
+        # [1]/[2] citation context can work.
+        if not self.valves.COLLECT_TOOL_SOURCES:
             return
         bucket = extra_params.get("__tool_sources__")
         if not isinstance(bucket, list):
@@ -1059,6 +1064,8 @@ class Pipe:
 
     async def _stream_tool_loop_result(self, result: Any, sources: Optional[list[dict[str, Any]]] = None, event_emitter=None):
         prepared_sources = self._prepare_sources_for_references(sources or [])
+        if prepared_sources:
+            await self._emit(event_emitter, f"🔖 Citation sources prepared: {len(prepared_sources)}", done=False)
         await self._emit_openwebui_citation_events(event_emitter, prepared_sources)
 
         if isinstance(result, dict) and result.get("kind") == "final_request":
