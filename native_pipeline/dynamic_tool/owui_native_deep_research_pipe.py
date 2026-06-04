@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.3.1-output-cleanup
+version: 0.3.3-rest-agents-as-native-tools
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe version. Do not upload the mixin patch by itself.
@@ -71,7 +71,7 @@ class Pipe:
                 "If GIS/ArcGIS tools are available, use the GIS workflow: identify project, inspect project summary/layers, then query feature/attribute/attachment data when available. "
                 "Do not stop at project metadata if the user asks for geospatial interpretation.\n"
                 "When you need a tool, use native tool calls only. Never print <tool_call> blocks in the final answer.\n"
-                "A v0.0.6-compatible REST preflight may provide KB/Web/GIS evidence before the native loop. Treat it as current tool evidence. "
+                "REST KB/Web/GIS agent capabilities are exposed as ordinary native tools, for example rest_kb_search, rest_web_search, rest_gis_list_projects, and rest_gis_api_request when available. Decide yourself whether the current request needs KB, Web, GIS, or a combination; do not wait for a separate preflight router. "
                 "Do not use notes, memory, tasks, automations, calendar, or image tools unless the user explicitly asks for those capabilities; for research prefer knowledge, web, and GIS tools. If citation numbers are provided, cite factual claims inline with [1], [2], using only the provided citation numbers. If evidence is incomplete or a tool is unavailable, say so explicitly. Answer in the user's language."
             ),
             # Tool loop guardrails
@@ -79,10 +79,13 @@ class Pipe:
             "FORCE_FINAL_AFTER_INFORMATIVE_ROUND": True,
             "TOOL_RESULT_MAX_CHARS": 14000,
             "MIN_INFORMATIVE_TOOL_CHARS": 80,
-            # v0.0.6-compatible REST preflight agents. These run before the
-            # native loop and inject their evidence into the same synthesis,
-            # while v0.2.x native/dynamic tools remain available.
-            "ENABLE_REST_AGENT_PREFLIGHT": True,
+            # v0.0.6-compatible REST agents are now exposed as native tools,
+            # not run as a separate preflight. Keep this false by default.
+            "ENABLE_REST_AGENT_PREFLIGHT": False,
+            "INJECT_REST_AGENT_TOOLS": True,
+            "REST_PREFLIGHT_AI_ROUTER": True,
+            "REST_PREFLIGHT_ROUTER_MAX_TOKENS": 1024,
+            "REST_PREFLIGHT_ROUTER_FALLBACK": "heuristic",
             "REST_PREFLIGHT_KB_FIRST": True,
             "REST_PREFLIGHT_WEB_ONLY_IF_KB_EMPTY": True,
             "REST_PREFLIGHT_RUN_GIS_ONLY_IF_EXPLICIT": True,
@@ -121,7 +124,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.3.1", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.3.3", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -250,13 +253,20 @@ class Pipe:
         the native loop so the model can synthesize or call additional tools.
         """
         token = self._rest_resolve_token(extra_params.get("__user__"))
-        plan = self._rest_preflight_plan(query)
-        await self._emit(event_emitter, f"🧭 REST preflight plan: {', '.join(k for k,v in plan.items() if v) or 'none'}", done=False)
+        plan = await self._rest_preflight_plan(query, messages, event_emitter)
+        plan_flags = [k for k, v in plan.items() if isinstance(v, bool) and v]
+        reason = str(plan.get("reason") or "")
+        prefix = "🤖 AI REST preflight plan" if plan.get("router") == "ai" else "🧭 REST preflight plan"
+        await self._emit(event_emitter, f"{prefix}: {', '.join(plan_flags) or 'none'}" + (f" — {truncate_text(reason, 180)}" if reason else ""), done=False)
 
         evidence_sections: list[str] = []
         kb_results: list[dict[str, Any]] = []
         web_results: list[dict[str, Any]] = []
         gis_results: list[dict[str, Any]] = []
+
+        if plan.get("answer_from_history"):
+            await self._emit(event_emitter, "🧠 REST preflight: AI router says chat history is enough; no REST agents", done=False)
+            return {"content": "", "kb": [], "web": [], "gis": [], "plan": plan}
 
         if plan.get("kb"):
             try:
@@ -295,16 +305,136 @@ class Pipe:
             await self._emit(event_emitter, f"✅ REST preflight finished — KB:{len(kb_results)} Web:{len(web_results)} GIS:{len(gis_results)}", done=False)
         return {"content": content, "kb": kb_results, "web": web_results, "gis": gis_results, "plan": plan}
 
-    def _rest_preflight_plan(self, query: str) -> dict[str, bool]:
+    async def _rest_preflight_plan(self, query: str, messages: list[dict[str, Any]], event_emitter=None) -> dict[str, Any]:
+        """Choose REST KB/Web/GIS preflight agents.
+
+        In the hybrid architecture, REST preflight agents are no longer selected
+        only by keyword heuristics. By default a small LLM supervisor decides
+        whether the current request needs KB, Web, and/or GIS before the native
+        dynamic tool loop starts. The old heuristic is kept only as a fallback
+        for robustness if the router LLM returns invalid JSON.
+        """
+        if getattr(self.valves, "REST_PREFLIGHT_AI_ROUTER", True):
+            try:
+                plan = await self._rest_ai_preflight_plan(query, messages)
+                if isinstance(plan, dict):
+                    normalized = self._normalize_rest_preflight_plan(plan)
+                    normalized["router"] = "ai"
+                    self._debug("rest_preflight_plan:ai", normalized)
+                    return normalized
+            except Exception as exc:
+                self._debug("rest_preflight_plan:ai_failed", f"{type(exc).__name__}: {exc}")
+                await self._emit(event_emitter, f"⚠️ AI REST router failed; using fallback router: {type(exc).__name__}", done=False)
+
+        fallback = self._rest_heuristic_preflight_plan(query)
+        fallback["router"] = "heuristic"
+        self._debug("rest_preflight_plan:heuristic", fallback)
+        return fallback
+
+    async def _rest_ai_preflight_plan(self, query: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        history = self._compact_router_history(messages, max_messages=12, max_chars=9000)
+        prompt = (
+            "You are the routing supervisor for a hybrid Open WebUI deep-research Pipe.\n"
+            "Your job is to decide which REST preflight agents should run BEFORE the native dynamic tool loop.\n"
+            "Return STRICT JSON only. Do not explain outside JSON.\n\n"
+            "Available REST preflight agents:\n"
+            "- kb: OpenWebUI Knowledge Base / internal fund/project/document retrieval. Use for internal documents, fund data, project reports, geological reports, or when the user asks based on knowledge/base/documents.\n"
+            "- web: OpenWebUI web search endpoint. Use for current/public/external information, fact checking, or if KB is unlikely to contain enough information.\n"
+            "- gis: GIS REST server. Use only when the request needs maps, coordinates, layers, project/layer metadata, spatial objects, ArcGIS/GIS, wells/anomalies/geometry, or explicitly asks GIS. Do not call GIS just because the topic is geology unless spatial/layer evidence is needed.\n\n"
+            "Policy:\n"
+            "- Let the user's intent and chat history decide.\n"
+            "- For internal geological/project questions, usually run kb.\n"
+            "- If KB should be tried first and web should run only if KB is empty/insufficient, set web=false and web_fallback=true.\n"
+            "- If the user explicitly asks web/internet, set web=true.\n"
+            "- If the user explicitly asks GIS/map/layer/spatial analysis, set gis=true.\n"
+            "- If the question can be answered from chat history only, set all agents false and answer_from_history=true.\n\n"
+            "JSON schema:\n"
+            "{\"answer_from_history\": boolean, \"kb\": boolean, \"web\": boolean, \"web_fallback\": boolean, \"gis\": boolean, \"reason\": string}\n\n"
+            f"Chat history:\n{history}\n\nLatest user message:\n{query}"
+        )
+        response = await self._external_chat_completion(
+            messages=[
+                {"role": "system", "content": "Return valid JSON only. No markdown. No reasoning text."},
+                {"role": "user", "content": prompt},
+            ],
+            tools_param=None,
+            use_tools=False,
+            max_tokens=int(getattr(self.valves, "REST_PREFLIGHT_ROUTER_MAX_TOKENS", 1024)),
+        )
+        msg = self._first_message_from_completion(response)
+        raw = (msg.get("content") or msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+        data = self._extract_json_object(raw)
+        return data
+
+    def _normalize_rest_preflight_plan(self, plan: dict[str, Any]) -> dict[str, Any]:
+        answer_from_history = bool(plan.get("answer_from_history", False))
+        kb = bool(plan.get("kb", False)) and not answer_from_history
+        web = bool(plan.get("web", False)) and not answer_from_history
+        gis = bool(plan.get("gis", False)) and not answer_from_history
+        web_fallback = bool(plan.get("web_fallback", False)) and not web and not answer_from_history
+        return {
+            "answer_from_history": answer_from_history,
+            "kb": kb,
+            "web": web,
+            "web_fallback": web_fallback,
+            "gis": gis,
+            "reason": str(plan.get("reason") or "")[:1000],
+        }
+
+    def _extract_json_object(self, text: str) -> dict[str, Any]:
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("empty router response")
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:json)?\s*", "", text)
+            text = re.sub(r"\s*```$", "", text)
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+        match = re.search(r"\{.*\}", text, flags=re.S)
+        if not match:
+            raise ValueError(f"No JSON object found in router response: {text[:300]}")
+        data = json.loads(match.group(0))
+        if not isinstance(data, dict):
+            raise ValueError("router JSON is not an object")
+        return data
+
+    def _compact_router_history(self, messages: list[dict[str, Any]], max_messages: int = 12, max_chars: int = 9000) -> str:
+        parts: list[str] = []
+        for msg in (messages or [])[-max_messages:]:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role not in {"user", "assistant"}:
+                continue
+            content = msg.get("content", "")
+            if isinstance(content, list):
+                text_parts = []
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        text_parts.append(str(part.get("text", "")))
+                content = "\n".join(text_parts)
+            parts.append(f"{role}: {truncate_text(content, 1200)}")
+        text = "\n\n".join(parts)
+        if len(text) > max_chars:
+            text = text[-max_chars:]
+        return text
+
+    def _rest_heuristic_preflight_plan(self, query: str) -> dict[str, Any]:
         q = (query or "").lower()
         explicit_web = any(x in q for x in ["web", "internet", "интернет", "веб", "гугл", "google", "в сети"])
         explicit_gis = any(x in q for x in ["gis", "гис", "arcgis", "карта", "карты", "слой", "слои", "координат", "пространствен", "layer", "map"])
         explicit_kb = any(x in q for x in ["баз", "knowledge", "kb", "фонд", "документ", "отчет", "материал"])
         return {
+            "answer_from_history": False,
             "kb": bool(getattr(self.valves, "REST_PREFLIGHT_KB_FIRST", True)) or explicit_kb,
             "web": explicit_web,
             "web_fallback": bool(getattr(self.valves, "REST_PREFLIGHT_WEB_ONLY_IF_KB_EMPTY", True)) and not explicit_gis,
             "gis": explicit_gis or (not getattr(self.valves, "REST_PREFLIGHT_RUN_GIS_ONLY_IF_EXPLICIT", True) and any(x in q for x in ["геолог", "месторожд", "аномал"])),
+            "reason": "heuristic fallback router",
         }
 
     def _rest_resolve_token(self, user: Optional[dict[str, Any]]) -> str:
@@ -547,8 +677,19 @@ class Pipe:
         mcp_tools = await self._load_mcp_tools(event_emitter=event_emitter)
         tools.update(mcp_tools)
 
-        # Fallbacks if the corresponding OWUI/MCP tools are absent.
-        if getattr(self.valves, "INJECT_FALLBACK_WEB_TOOL", True) and not any(n in tools for n in ["search_web", "web_search", "fallback_web_search"]):
+        # v0.0.6-compatible REST agents exposed inside the native tool loop.
+        # This is the preferred hybrid architecture: the model chooses KB/Web/GIS
+        # by ordinary function calling instead of a separate REST preflight router.
+        if getattr(self.valves, "INJECT_REST_AGENT_TOOLS", True):
+            rest_tools = self._make_rest_agent_tools()
+            for name, tool in rest_tools.items():
+                if name not in tools:
+                    tools[name] = tool
+            await self._emit(event_emitter, "🧩 Injected REST agent tools into native loop: rest_kb_search, rest_web_search, rest_gis_list_projects, rest_gis_api_request", done=False)
+
+        # Backward-compatible fallbacks if explicitly needed. Avoid duplicates when
+        # the new REST agent tools are already present.
+        if getattr(self.valves, "INJECT_FALLBACK_WEB_TOOL", True) and not any(n in tools for n in ["search_web", "web_search", "fallback_web_search", "rest_web_search"]):
             tools["fallback_web_search"] = self._make_fallback_web_tool()
             await self._emit(event_emitter, "🌐 Injected fallback_web_search", done=False)
 
@@ -690,6 +831,88 @@ class Pipe:
                             continue
             return {}
         return json.loads(text)
+
+    # ------------------------- REST agent native tools -------------------------
+
+    def _make_rest_agent_tools(self) -> dict[str, dict[str, Any]]:
+        async def rest_kb_search(query: str, count: int = 8, __user__: Optional[dict[str, Any]] = None, __event_emitter__=None):
+            """Search OWUI default knowledge collections through the REST retrieval endpoint."""
+            token = self._rest_resolve_token(__user__)
+            results = await self._rest_kb_agent(query, token, __event_emitter__)
+            return {"results": results[: max(1, int(count))], "note": "REST KB search via /api/v1/retrieval/query/collection"}
+
+        async def rest_web_search(query: str, count: int = 5, __user__: Optional[dict[str, Any]] = None, __event_emitter__=None):
+            """Search the web through OpenWebUI REST web-search endpoint."""
+            token = self._rest_resolve_token(__user__)
+            results = await self._rest_web_agent(query, token, __event_emitter__)
+            return {"results": results[: max(1, int(count))], "note": "REST web search via OpenWebUI /api/v1/retrieval/process/web/search"}
+
+        async def rest_gis_list_projects(__event_emitter__=None):
+            """List GIS/ArcGIS projects through the REST GIS server."""
+            results = await self._rest_gis_agent("list projects", __event_emitter__)
+            return {"results": results, "note": "REST GIS /list_projects; metadata only unless followed by rest_gis_api_request"}
+
+        async def rest_gis_api_request(endpoint: str, payload: Optional[dict[str, Any]] = None, method: str = "POST"):
+            """Call a GIS REST endpoint after project discovery."""
+            data = await self._rest_gis_request(method.upper(), endpoint, json_body=payload or {})
+            return {"endpoint": endpoint, "method": method.upper(), "data": data}
+
+        return {
+            "rest_kb_search": {
+                "spec": {
+                    "name": "rest_kb_search",
+                    "description": "Search internal/fund/project knowledge collections via OWUI REST retrieval. Use for KB, фондовые данные, internal documents, reports, project documentation, geological criteria from documents.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Specific search query for the knowledge base."},
+                            "count": {"type": "integer", "default": 8, "description": "Maximum returned chunks."},
+                        },
+                        "required": ["query"],
+                    },
+                },
+                "callable": rest_kb_search,
+            },
+            "rest_web_search": {
+                "spec": {
+                    "name": "rest_web_search",
+                    "description": "Search public web via OpenWebUI REST web-search endpoint. Use for current/public/external facts or when KB evidence is insufficient.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Web search query."},
+                            "count": {"type": "integer", "default": 5},
+                        },
+                        "required": ["query"],
+                    },
+                },
+                "callable": rest_web_search,
+            },
+            "rest_gis_list_projects": {
+                "spec": {
+                    "name": "rest_gis_list_projects",
+                    "description": "List GIS/ArcGIS projects from the GIS REST server. Use when the request needs GIS, maps, layers, project metadata, spatial data, or ArcGIS context.",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+                "callable": rest_gis_list_projects,
+            },
+            "rest_gis_api_request": {
+                "spec": {
+                    "name": "rest_gis_api_request",
+                    "description": "Call a GIS REST endpoint to inspect project/layers/features/attachments after discovering available endpoints/projects. Prefer after rest_gis_list_projects.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "endpoint": {"type": "string", "description": "Endpoint path, e.g. /list_projects or another GIS REST path."},
+                            "payload": {"type": "object", "default": {}},
+                            "method": {"type": "string", "enum": ["GET", "POST"], "default": "POST"},
+                        },
+                        "required": ["endpoint"],
+                    },
+                },
+                "callable": rest_gis_api_request,
+            },
+        }
 
     # ------------------------- fallback tools -------------------------
 
@@ -865,7 +1088,7 @@ class Pipe:
         metadata_only = ["list_knowledge", "search_knowledge_bases", "query_knowledge_bases"]
         if any(x in n for x in metadata_only):
             return False
-        return any(x in n for x in ["knowledge_files", "view_knowledge", "view_file", "fetch", "web", "gis", "arcgis", "layer", "project"])
+        return any(x in n for x in ["rest_kb", "rest_web", "rest_gis", "knowledge_files", "view_knowledge", "view_file", "fetch", "web", "gis", "arcgis", "layer", "project"])
 
     def _collect_sources(self, tool_name: str, args: dict[str, Any], raw: Any, text: str, extra_params: dict[str, Any]) -> None:
         if not getattr(self.valves, "COLLECT_TOOL_SOURCES", True):
