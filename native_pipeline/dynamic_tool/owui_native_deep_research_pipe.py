@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research
-version: 0.2.5-citation-events-restored
+version: 0.2.6-system-message-order-fix
 license: MIT
 requirements: pydantic>=2.0.0, httpx>=0.27.0
 
@@ -198,7 +198,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.2.5", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "tool_visibility": "all_loaded_tools"})
+        self._debug("initialized", {"version": "0.2.6", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL, "tool_visibility": "all_loaded_tools"})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -1129,6 +1129,7 @@ class Pipe:
             yield token
 
     async def _external_chat_completion_stream(self, *, messages: list[dict[str, Any]], tools_param: Optional[list[dict[str, Any]]], use_tools: bool, max_tokens: int):
+        messages = self._normalize_messages_for_provider(messages)
         base = self.valves.LLM_BASE_URL.rstrip("/")
         headers = {"Content-Type": "application/json"}
         if self.valves.LLM_API_KEY:
@@ -1168,6 +1169,7 @@ class Pipe:
                         yield token
 
     async def _external_chat_completion(self, *, messages: list[dict[str, Any]], tools_param: Optional[list[dict[str, Any]]], use_tools: bool, max_tokens: int) -> dict[str, Any]:
+        messages = self._normalize_messages_for_provider(messages)
         base = self.valves.LLM_BASE_URL.rstrip("/")
         headers = {"Content-Type": "application/json"}
         if self.valves.LLM_API_KEY:
@@ -1254,13 +1256,52 @@ class Pipe:
         return set()
 
     def _strip_tool_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        cleaned = []
+        """Return only user/assistant chat turns from inbound OWUI history.
+
+        The pipe builds its own leading system prompt. OpenWebUI may include
+        extra system messages or injected context in history/sources, and strict
+        vLLM/Qwen backends reject requests where any system message appears
+        after the first turn.
+        """
+        cleaned: list[dict[str, Any]] = []
         for m in messages or []:
-            if not isinstance(m, dict) or m.get("role") == "tool":
+            if not isinstance(m, dict):
                 continue
-            item = {"role": m.get("role", "user"), "content": m.get("content", "")}
+            role = m.get("role")
+            if role not in {"user", "assistant"}:
+                continue
+            item = {"role": role, "content": m.get("content", "")}
             cleaned.append(item)
         return cleaned
+
+    def _normalize_messages_for_provider(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Merge all system messages into one leading system message.
+
+        This fixes provider errors like: "System message must be at the
+        beginning." It also avoids unsupported roles leaking to the external
+        OpenAI-compatible endpoint.
+        """
+        system_parts: list[str] = []
+        normalized: list[dict[str, Any]] = []
+        for raw in messages or []:
+            if not isinstance(raw, dict):
+                continue
+            role = raw.get("role") or "user"
+            content = raw.get("content", "")
+            if role == "system":
+                if content:
+                    system_parts.append(str(content))
+                continue
+            if role not in {"user", "assistant", "tool"}:
+                role = "user"
+            msg = dict(raw)
+            msg["role"] = role
+            if role != "assistant":
+                msg.pop("tool_calls", None)
+            normalized.append(msg)
+        if system_parts:
+            return [{"role": "system", "content": "\n\n".join(system_parts)}, *normalized]
+        return normalized
 
     def _latest_user_message(self, messages: list[dict[str, Any]]) -> str:
         for m in reversed(messages or []):
