@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.3.8-single-agent-quality-gis-fix
+version: 0.3.9-native-kb-search-only
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe version. Do not upload the mixin patch by itself.
@@ -17,7 +17,8 @@ What this version does:
 - Uses adaptive search depth: simple lookups can finish fast, deep document research must collect multiple evidence chunks before final synthesis.
 - Adds skilled_document_search: a native tool that internally performs multi-query KB evidence gathering to match the slower single-agent baseline.
 - Improves application-vs-fund comparisons with two-phase KB querying across both application and fund KBs.
-- Fixes GIS project search local fallback for Cyrillic/Latin project names, e.g. Лекын-Тальбейская -> LekynTalbey / lekyn_new_data.
+- Removes hardcoded project/entity matching logic.
+- Removes rest_kb_search from native tools; document search now uses OpenWebUI native query_knowledge_files/search_knowledge_files only.
 - GIS search falls back to list_projects + local filtering when /search_projects endpoints are absent.
 - Uses Linux-friendly GIS defaults such as 172.17.0.1:10002.
 """
@@ -61,7 +62,6 @@ class Pipe:
         # Needed if you want fallback OWUI web endpoint or REST GIS fallback.
         OWUI_BASE_URL: str = Field(default="http://87.228.65.110:8503")
         OWUI_SERVICE_TOKEN: str = Field(default="", description="Bearer token for direct OWUI REST agents: KB and web search.")
-        DEFAULT_KNOWLEDGE_IDS: str = Field(default="2a0b4bcd-aa58-452e-a01d-e90cd16a3229,59698dd0-d6c0-45a6-a5b0-96f3fd8bb680", description="Fallback KB collection IDs for REST KB agent: application/request KB + fund materials KB, comma-separated.")
         GIS_BASE_URL: str = Field(default="http://172.17.0.1:10002")
         DEBUG_PRINTS: bool = Field(default=True)
 
@@ -75,8 +75,8 @@ class Pipe:
                 "If GIS/ArcGIS tools are available, use the GIS workflow: identify project, inspect project summary/layers, then query feature/attribute/attachment data when available. "
                 "Do not stop at project metadata if the user asks for geospatial interpretation.\n"
                 "When you need a tool, use native tool calls only. Never print <tool_call> blocks in the final answer.\n"
-                "REST KB/Web/GIS agent capabilities are exposed as ordinary native tools. GIS is exposed as a set of dedicated gis_* tools, not only a generic API request. Decide yourself whether the current request needs KB, Web, GIS, or a combination; do not wait for a separate preflight router. "
-                "For complex document-research tasks, first use skilled_document_search when available. It is a single-agent-style multi-query document search that cross-checks several evidence chunks before synthesis. Do not stop after the first matching document. Prefer skilled_document_search/query_knowledge_files/rest_kb_search over filename-only search_knowledge_files. If the user asks to compare application/request documents with fund materials, first extract the application/request claims, then separately search fund materials for confirmation/refutation, and only then synthesize a comparison table. If the user says only knowledge bases/documents, do not use web or GIS unless later explicitly requested. "
+                "REST Web/GIS agent capabilities are exposed as ordinary native tools; KB retrieval must use OpenWebUI native knowledge tools. GIS is exposed as a set of dedicated gis_* tools, not only a generic API request. Decide yourself whether the current request needs KB, Web, GIS, or a combination; do not wait for a separate preflight router. "
+                "For complex document-research tasks, first use skilled_document_search when available. It is a single-agent-style multi-query document search that cross-checks several evidence chunks before synthesis. Do not stop after the first matching document. Prefer skilled_document_search/query_knowledge_files over filename-only search_knowledge_files. If the user asks to compare application/request documents with fund materials, first extract the application/request claims, then separately search fund materials for confirmation/refutation, and only then synthesize a comparison table. If the user says only knowledge bases/documents, do not use web or GIS unless later explicitly requested. "
                 "For GIS search, if search by name fails or endpoint is absent, first list projects, then choose the closest project id/name and continue with summary/layers. "
                 "Do not use notes, memory, tasks, automations, calendar, or image tools unless the user explicitly asks for those capabilities; for research prefer knowledge, web, and GIS tools. If citation numbers are provided, cite factual claims inline with [1], [2], using only the provided citation numbers. If evidence is incomplete or a tool is unavailable, say so explicitly. Answer in the user's language."
             ),
@@ -147,7 +147,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.3.8", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.3.9", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -271,197 +271,9 @@ class Pipe:
     # ------------------------- v0.0.6 REST agent preflight -------------------------
 
     async def _run_rest_agent_preflight(self, *, query: str, messages: list[dict[str, Any]], extra_params: dict[str, Any], event_emitter=None) -> dict[str, Any]:
-        """Run v0.0.6-style REST agents before the native tool loop.
-
-        This is the hybrid layer: it does not replace v0.2.x native tools. It
-        directly calls OWUI KB/Web and GIS REST endpoints like v0.0.6, stores
-        sources for OpenWebUI citation events, and injects compact evidence into
-        the native loop so the model can synthesize or call additional tools.
-        """
-        token = self._rest_resolve_token(extra_params.get("__user__"))
-        plan = await self._rest_preflight_plan(query, messages, event_emitter)
-        plan_flags = [k for k, v in plan.items() if isinstance(v, bool) and v]
-        reason = str(plan.get("reason") or "")
-        prefix = "🤖 AI REST preflight plan" if plan.get("router") == "ai" else "🧭 REST preflight plan"
-        await self._emit(event_emitter, f"{prefix}: {', '.join(plan_flags) or 'none'}" + (f" — {truncate_text(reason, 180)}" if reason else ""), done=False)
-
-        evidence_sections: list[str] = []
-        kb_results: list[dict[str, Any]] = []
-        web_results: list[dict[str, Any]] = []
-        gis_results: list[dict[str, Any]] = []
-
-        if plan.get("answer_from_history"):
-            await self._emit(event_emitter, "🧠 REST preflight: AI router says chat history is enough; no REST agents", done=False)
-            return {"content": "", "kb": [], "web": [], "gis": [], "plan": plan}
-
-        if plan.get("kb"):
-            try:
-                kb_results = await self._rest_kb_agent(query, token, event_emitter)
-                if kb_results:
-                    evidence_sections.append(self._format_rest_evidence("Knowledge Base REST Agent", kb_results))
-                    self._collect_sources("rest_kb_agent", {"query": query}, {"results": kb_results}, self._stringify(kb_results), extra_params)
-            except Exception as exc:
-                await self._emit(event_emitter, f"⚠️ REST KB Agent error: {type(exc).__name__}: {exc}", done=False)
-
-        run_web = plan.get("web")
-        if not run_web and plan.get("web_fallback"):
-            useful_kb = sum(1 for r in kb_results if len(str(r.get("content", ""))) > 100)
-            run_web = useful_kb == 0
-
-        if run_web:
-            try:
-                web_results = await self._rest_web_agent(query, token, event_emitter)
-                if web_results:
-                    evidence_sections.append(self._format_rest_evidence("Web REST Agent", web_results))
-                    self._collect_sources("rest_web_agent", {"query": query}, {"results": web_results}, self._stringify(web_results), extra_params)
-            except Exception as exc:
-                await self._emit(event_emitter, f"⚠️ REST Web Agent error: {type(exc).__name__}: {exc}", done=False)
-
-        if plan.get("gis"):
-            try:
-                gis_results = await self._rest_gis_agent(query, event_emitter)
-                if gis_results:
-                    evidence_sections.append(self._format_rest_evidence("GIS REST Agent", gis_results))
-                    self._collect_sources("rest_gis_agent", {"query": query}, {"results": gis_results}, self._stringify(gis_results), extra_params)
-            except Exception as exc:
-                await self._emit(event_emitter, f"⚠️ REST GIS Agent error: {type(exc).__name__}: {exc}", done=False)
-
-        content = "\n\n".join(x for x in evidence_sections if x.strip())
-        if content:
-            await self._emit(event_emitter, f"✅ REST preflight finished — KB:{len(kb_results)} Web:{len(web_results)} GIS:{len(gis_results)}", done=False)
-        return {"content": content, "kb": kb_results, "web": web_results, "gis": gis_results, "plan": plan}
-
-    async def _rest_preflight_plan(self, query: str, messages: list[dict[str, Any]], event_emitter=None) -> dict[str, Any]:
-        """Choose REST KB/Web/GIS preflight agents.
-
-        In the hybrid architecture, REST preflight agents are no longer selected
-        only by keyword heuristics. By default a small LLM supervisor decides
-        whether the current request needs KB, Web, and/or GIS before the native
-        dynamic tool loop starts. The old heuristic is kept only as a fallback
-        for robustness if the router LLM returns invalid JSON.
-        """
-        if getattr(self.valves, "REST_PREFLIGHT_AI_ROUTER", True):
-            try:
-                plan = await self._rest_ai_preflight_plan(query, messages)
-                if isinstance(plan, dict):
-                    normalized = self._normalize_rest_preflight_plan(plan)
-                    normalized["router"] = "ai"
-                    self._debug("rest_preflight_plan:ai", normalized)
-                    return normalized
-            except Exception as exc:
-                self._debug("rest_preflight_plan:ai_failed", f"{type(exc).__name__}: {exc}")
-                await self._emit(event_emitter, f"⚠️ AI REST router failed; using fallback router: {type(exc).__name__}", done=False)
-
-        fallback = self._rest_heuristic_preflight_plan(query)
-        fallback["router"] = "heuristic"
-        self._debug("rest_preflight_plan:heuristic", fallback)
-        return fallback
-
-    async def _rest_ai_preflight_plan(self, query: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        history = self._compact_router_history(messages, max_messages=12, max_chars=9000)
-        prompt = (
-            "You are the routing supervisor for a hybrid Open WebUI deep-research Pipe.\n"
-            "Your job is to decide which REST preflight agents should run BEFORE the native dynamic tool loop.\n"
-            "Return STRICT JSON only. Do not explain outside JSON.\n\n"
-            "Available REST preflight agents:\n"
-            "- kb: OpenWebUI Knowledge Base / internal fund/project/document retrieval. Use for internal documents, fund data, project reports, geological reports, or when the user asks based on knowledge/base/documents.\n"
-            "- web: OpenWebUI web search endpoint. Use for current/public/external information, fact checking, or if KB is unlikely to contain enough information.\n"
-            "- gis: GIS REST server. Use only when the request needs maps, coordinates, layers, project/layer metadata, spatial objects, ArcGIS/GIS, wells/anomalies/geometry, or explicitly asks GIS. Do not call GIS just because the topic is geology unless spatial/layer evidence is needed.\n\n"
-            "Policy:\n"
-            "- Let the user's intent and chat history decide.\n"
-            "- For internal geological/project questions, usually run kb.\n"
-            "- If KB should be tried first and web should run only if KB is empty/insufficient, set web=false and web_fallback=true.\n"
-            "- If the user explicitly asks web/internet, set web=true.\n"
-            "- If the user explicitly asks GIS/map/layer/spatial analysis, set gis=true.\n"
-            "- If the question can be answered from chat history only, set all agents false and answer_from_history=true.\n\n"
-            "JSON schema:\n"
-            "{\"answer_from_history\": boolean, \"kb\": boolean, \"web\": boolean, \"web_fallback\": boolean, \"gis\": boolean, \"reason\": string}\n\n"
-            f"Chat history:\n{history}\n\nLatest user message:\n{query}"
-        )
-        response = await self._external_chat_completion(
-            messages=[
-                {"role": "system", "content": "Return valid JSON only. No markdown. No reasoning text."},
-                {"role": "user", "content": prompt},
-            ],
-            tools_param=None,
-            use_tools=False,
-            max_tokens=int(getattr(self.valves, "REST_PREFLIGHT_ROUTER_MAX_TOKENS", 1024)),
-        )
-        msg = self._first_message_from_completion(response)
-        raw = (msg.get("content") or msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
-        data = self._extract_json_object(raw)
-        return data
-
-    def _normalize_rest_preflight_plan(self, plan: dict[str, Any]) -> dict[str, Any]:
-        answer_from_history = bool(plan.get("answer_from_history", False))
-        kb = bool(plan.get("kb", False)) and not answer_from_history
-        web = bool(plan.get("web", False)) and not answer_from_history
-        gis = bool(plan.get("gis", False)) and not answer_from_history
-        web_fallback = bool(plan.get("web_fallback", False)) and not web and not answer_from_history
-        return {
-            "answer_from_history": answer_from_history,
-            "kb": kb,
-            "web": web,
-            "web_fallback": web_fallback,
-            "gis": gis,
-            "reason": str(plan.get("reason") or "")[:1000],
-        }
-
-    def _extract_json_object(self, text: str) -> dict[str, Any]:
-        text = (text or "").strip()
-        if not text:
-            raise ValueError("empty router response")
-        if text.startswith("```"):
-            text = re.sub(r"^```(?:json)?\s*", "", text)
-            text = re.sub(r"\s*```$", "", text)
-        try:
-            data = json.loads(text)
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            pass
-        match = re.search(r"\{.*\}", text, flags=re.S)
-        if not match:
-            raise ValueError(f"No JSON object found in router response: {text[:300]}")
-        data = json.loads(match.group(0))
-        if not isinstance(data, dict):
-            raise ValueError("router JSON is not an object")
-        return data
-
-    def _compact_router_history(self, messages: list[dict[str, Any]], max_messages: int = 12, max_chars: int = 9000) -> str:
-        parts: list[str] = []
-        for msg in (messages or [])[-max_messages:]:
-            if not isinstance(msg, dict):
-                continue
-            role = msg.get("role")
-            if role not in {"user", "assistant"}:
-                continue
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                text_parts = []
-                for part in content:
-                    if isinstance(part, dict) and part.get("type") == "text":
-                        text_parts.append(str(part.get("text", "")))
-                content = "\n".join(text_parts)
-            parts.append(f"{role}: {truncate_text(content, 1200)}")
-        text = "\n\n".join(parts)
-        if len(text) > max_chars:
-            text = text[-max_chars:]
-        return text
-
-    def _rest_heuristic_preflight_plan(self, query: str) -> dict[str, Any]:
-        q = (query or "").lower()
-        explicit_web = any(x in q for x in ["web", "internet", "интернет", "веб", "гугл", "google", "в сети"])
-        explicit_gis = any(x in q for x in ["gis", "гис", "arcgis", "карта", "карты", "слой", "слои", "координат", "пространствен", "layer", "map"])
-        explicit_kb = any(x in q for x in ["баз", "knowledge", "kb", "фонд", "документ", "отчет", "материал"])
-        return {
-            "answer_from_history": False,
-            "kb": bool(getattr(self.valves, "REST_PREFLIGHT_KB_FIRST", True)) or explicit_kb,
-            "web": explicit_web,
-            "web_fallback": bool(getattr(self.valves, "REST_PREFLIGHT_WEB_ONLY_IF_KB_EMPTY", True)) and not explicit_gis,
-            "gis": explicit_gis or (not getattr(self.valves, "REST_PREFLIGHT_RUN_GIS_ONLY_IF_EXPLICIT", True) and any(x in q for x in ["геолог", "месторожд", "аномал"])),
-            "reason": "heuristic fallback router",
-        }
+        # Disabled in v0.3.9: KB/document retrieval must happen through
+        # OpenWebUI native knowledge tools inside the native tool loop.
+        return {"kb": [], "web": [], "gis": [], "errors": [], "plan": {"mode": "disabled"}}
 
     def _rest_resolve_token(self, user: Optional[dict[str, Any]]) -> str:
         if self.valves.OWUI_SERVICE_TOKEN:
@@ -470,93 +282,107 @@ class Pipe:
             return str(user.get("token") or user.get("api_key") or user.get("access_token") or "").strip()
         return ""
 
-    async def _rest_kb_agent(self, query: str, token: str, event_emitter=None) -> list[dict[str, Any]]:
-        await self._emit(event_emitter, "📚 REST KB Agent started", done=False)
-        if not token:
-            await self._emit(event_emitter, "⚠️ REST KB Agent: OWUI_SERVICE_TOKEN is empty", done=False)
-            return []
-        kb_ids = [x.strip() for x in str(self.valves.DEFAULT_KNOWLEDGE_IDS or "").split(",") if x.strip() and x.strip() != "-"]
-        if not kb_ids:
-            await self._emit(event_emitter, "⚠️ REST KB Agent: DEFAULT_KNOWLEDGE_IDS is empty", done=False)
-            return []
-        fact_queries = self._rest_fact_queries(query)
-        results: list[dict[str, Any]] = []
-        for kb_id in kb_ids:
-            for idx, q in enumerate(fact_queries, 1):
-                await self._emit(event_emitter, f"📚 REST KB Fact {idx} → {self._short_id(kb_id)}", done=False)
-                payload = {
-                    "collection_names": [kb_id],
-                    "query": q,
-                    "k": int(getattr(self.valves, "REST_PREFLIGHT_KB_TOP_K", 5)),
-                    "hybrid_bm25_weight": float(getattr(self.valves, "REST_PREFLIGHT_HYBRID_BM25_WEIGHT", 0.5)),
-                }
-                data = await self._rest_owui_request("POST", "/api/v1/retrieval/query/collection", token=token, json_body=payload)
-                chunks = self._rest_normalize_retrieval_results(data)
-                await self._emit(event_emitter, f"📚 REST KB Fact {idx} ← {len(chunks)} chunk(s)", done=False)
-                for ch in chunks:
-                    meta = ch.get("metadata") if isinstance(ch.get("metadata"), dict) else {}
-                    results.append({
-                        "source": meta.get("source") or meta.get("name") or f"KB:{kb_id}",
-                        "content": ch.get("content", ""),
-                        "metadata": meta,
-                        "score": ch.get("score"),
-                        "fact_query": q,
-                    })
-        deduped = self._dedupe_rest_results(results)
-        await self._emit(event_emitter, f"✅ REST KB Agent finished: {len(deduped)} result(s)", done=False)
-        return deduped[:20]
+    async def _skilled_document_search_native_agent(self, *, query: str, tools_dict: dict[str, Any], extra_params: dict[str, Any], event_emitter=None, max_results: int = 18) -> dict[str, Any]:
+        """Single-agent-style document search using OWUI native knowledge tools only.
 
-    async def _skilled_document_search_agent(self, *, query: str, token: str, event_emitter=None, max_results: int = 18) -> dict[str, Any]:
-        """Run a slower single-agent-style multi-query document search.
-
-        This tool exists because the native tool loop may otherwise stop after
-        the first matching document. It deliberately performs the kind of
-        broader evidence gathering a skilled one-agent setup does: formulate
-        focused aspects, query each aspect, dedupe, diversify, then return a
-        coverage report and evidence chunks for synthesis.
+        This intentionally does NOT use REST /api/v1/retrieval/query/collection or
+        REST KB collection IDs. It calls the same native tools a regular OWUI agent
+        would use: query_knowledge_files for semantic chunks and search_knowledge_files
+        for file-name discovery.
         """
-        await self._emit(event_emitter, "🧠 Skilled Document Agent started", done=False)
-        if not token:
-            await self._emit(event_emitter, "⚠️ Skilled Document Agent: OWUI_SERVICE_TOKEN is empty", done=False)
-            return {"mode": "skilled_document_search", "query": query, "focused_queries": [], "results": [], "coverage": [], "warning": "OWUI_SERVICE_TOKEN is empty"}
-
+        if not isinstance(tools_dict, dict):
+            tools_dict = {}
+        available = [n for n in ["query_knowledge_files", "search_knowledge_files"] if n in tools_dict]
+        if not available:
+            return {"mode": "skilled_document_search_native", "query": query, "focused_queries": [], "results": [], "warning": "OpenWebUI native knowledge tools query_knowledge_files/search_knowledge_files are not loaded"}
         focused_queries = await self._skilled_document_queries(query, event_emitter=event_emitter)
-        focused_queries = self._dedupe_keep_order([q for q in focused_queries if str(q).strip()])
-        min_q = int(getattr(self.valves, "SKILLED_DOCUMENT_MIN_DISTINCT_QUERIES", 4))
-        if len(focused_queries) < min_q:
-            focused_queries = self._dedupe_keep_order(focused_queries + self._rest_fact_queries(query))[: int(getattr(self.valves, "SKILLED_DOCUMENT_QUERY_COUNT", 6))]
-
-        await self._emit(event_emitter, f"🧠 Skilled Document Agent planned {len(focused_queries)} focused query/queries", done=False)
-        top_k = int(getattr(self.valves, "SKILLED_DOCUMENT_TOP_K_PER_QUERY", 6))
+        focused_queries = focused_queries[: int(getattr(self.valves, "SKILLED_DOCUMENT_QUERY_COUNT", 8))]
+        await self._emit(event_emitter, f"🧠 Native Skilled Document Agent planned {len(focused_queries)} focused query/queries", done=False)
         all_results: list[dict[str, Any]] = []
-        coverage: list[dict[str, Any]] = []
-        for idx, q in enumerate(focused_queries, 1):
-            await self._emit(event_emitter, f"🧠 Skilled Doc Query {idx}/{len(focused_queries)} → {truncate_text(q, 120)}", done=False)
-            chunks = await self._rest_kb_query_once(q, token=token, top_k=top_k)
-            await self._emit(event_emitter, f"🧠 Skilled Doc Query {idx} ← {len(chunks)} chunk(s)", done=False)
-            coverage.append({"query": q, "chunks": len(chunks), "sources": self._dedupe_keep_order([str(c.get("source") or "") for c in chunks if c.get("source")])[:6]})
-            for ch in chunks:
-                ch = dict(ch)
-                ch["fact_query"] = q
-                ch["aspect_query_index"] = idx
-                ch["evidence_group"] = self._evidence_group_from_query(q)
-                all_results.append(ch)
-
+        per_query: list[dict[str, Any]] = []
+        top_k = max(3, int(getattr(self.valves, "SKILLED_DOCUMENT_TOP_K_PER_QUERY", 7)))
+        for i, q in enumerate(focused_queries, 1):
+            await self._emit(event_emitter, f"🧠 Native Doc Query {i}/{len(focused_queries)} → {truncate_text(q, 120)}", done=False)
+            q_results: list[dict[str, Any]] = []
+            # Prefer semantic content chunks. File-name search is a secondary discovery signal.
+            for tool_name in ["query_knowledge_files", "search_knowledge_files"]:
+                if tool_name not in tools_dict:
+                    continue
+                try:
+                    raw = await self._call_loaded_tool_for_internal_search(tool_name, {"query": q, "count": top_k}, tools_dict, extra_params)
+                    chunks = self._native_knowledge_result_chunks(raw, tool_name=tool_name, query=q)
+                    q_results.extend(chunks)
+                except Exception as exc:
+                    self._debug("native_skilled_search_tool_failed", {"tool": tool_name, "query": q, "error": f"{type(exc).__name__}: {exc}"})
+            q_results = self._rank_skilled_document_results(query, q_results)[:top_k]
+            all_results.extend(q_results)
+            per_query.append({"query": q, "results_count": len(q_results)})
+            await self._emit(event_emitter, f"🧠 Native Doc Query {i} ← {len(q_results)} evidence chunk(s)", done=False)
         ranked = self._rank_skilled_document_results(query, all_results)
-        limit = max(1, min(int(max_results or 18), int(getattr(self.valves, "SKILLED_DOCUMENT_MAX_EVIDENCE", 18))))
-        selected = ranked[:limit]
-        await self._emit(event_emitter, f"✅ Skilled Document Agent finished: {len(selected)} evidence chunk(s) from {len(focused_queries)} query/queries", done=False)
+        max_ev = max(1, int(max_results or getattr(self.valves, "SKILLED_DOCUMENT_MAX_EVIDENCE", 28)))
+        final = ranked[:max_ev]
+        await self._emit(event_emitter, f"✅ Native Skilled Document Agent finished: {len(final)} evidence chunk(s)", done=False)
         return {
-            "mode": "skilled_document_search",
+            "mode": "skilled_document_search_native",
             "query": query,
             "focused_queries": focused_queries,
-            "coverage": coverage,
-            "results": selected,
-            "instruction": (
-                "Use these diversified evidence chunks for synthesis. Compare across aspects and sources. "
-                "Do not rely on a single first document; cite only claims supported by the returned evidence."
-            ),
+            "coverage": per_query,
+            "results": final,
+            "tools_used": available,
+            "note": "Used OpenWebUI native query_knowledge_files/search_knowledge_files only; REST KB search is disabled.",
         }
+
+    async def _call_loaded_tool_for_internal_search(self, tool_name: str, args: dict[str, Any], tools_dict: dict[str, Any], extra_params: dict[str, Any]) -> Any:
+        tool = tools_dict.get(tool_name) or {}
+        if tool.get("direct"):
+            event_call = (extra_params or {}).get("__event_call__")
+            if not callable(event_call):
+                raise RuntimeError(f"Direct tool {tool_name} requires __event_call__")
+            return await self._maybe_await(event_call({"type": "execute:tool", "data": {"id": str(uuid.uuid4()), "name": tool_name, "params": args, "server": tool.get("server", {})}}))
+        fn = tool.get("callable")
+        if not callable(fn):
+            raise RuntimeError(f"Tool {tool_name} has no callable")
+        try:
+            from open_webui.utils.tools import get_updated_tool_function
+            fn = await self._maybe_await(get_updated_tool_function(function=fn, extra_params=extra_params))
+        except Exception:
+            pass
+        spec = tool.get("spec") or {}
+        props = ((spec.get("parameters") or {}).get("properties") or {}) if isinstance(spec, dict) else {}
+        clean_args = dict(args or {})
+        if props:
+            clean_args = {k: v for k, v in clean_args.items() if k in props}
+        return await self._maybe_await(fn(**clean_args))
+
+    def _native_knowledge_result_chunks(self, raw: Any, *, tool_name: str, query: str) -> list[dict[str, Any]]:
+        parsed = raw
+        if isinstance(parsed, str):
+            try:
+                parsed = json.loads(parsed)
+            except Exception:
+                parsed = raw
+        candidates: list[Any] = []
+        self._walk_source_dicts(parsed, candidates)
+        chunks: list[dict[str, Any]] = []
+        for item in candidates[:80]:
+            src = self._normalize_source(item, tool_name, query) if isinstance(item, dict) else None
+            if not src:
+                continue
+            content = src.get("snippet") or ""
+            if len(str(content).strip()) < 30:
+                continue
+            chunks.append({
+                "content": content,
+                "metadata": {"source": src.get("title") or src.get("tool") or tool_name, "url": src.get("url") or "", "query": query},
+                "source": src.get("title") or tool_name,
+                "tool": tool_name,
+                "query": query,
+            })
+        if not chunks and isinstance(parsed, list):
+            for x in parsed[:20]:
+                if isinstance(x, str) and len(x.strip()) >= 30:
+                    chunks.append({"content": x.strip(), "metadata": {"source": tool_name, "query": query}, "source": tool_name, "tool": tool_name, "query": query})
+        return chunks
 
     async def _skilled_document_queries(self, query: str, event_emitter=None) -> list[str]:
         # For the most important use case reported by Vadim — compare the
@@ -594,60 +420,9 @@ class Pipe:
         return fallback[: int(getattr(self.valves, "SKILLED_DOCUMENT_QUERY_COUNT", 8))]
 
     def _skilled_static_queries(self, query: str) -> list[str]:
-        q = str(query or "")
-        low = q.lower()
-        if not ("лекын" in low or "талбей" in low or "тальбей" in low):
-            return []
-        # Application/request vs fund-material comparison. These are deliberately
-        # specific because the single-agent baseline succeeds by looking for exact
-        # application claims and then checking historical fund documents.
-        if ("заяв" in low or "проект грр" in low) and ("фонд" in low or "материал" in low or "подтверж" in low or "опроверж" in low or "сравн" in low):
-            return [
-                "заявка Лекын-Тальбейская площадь проект ГРР 2025 площадь 241,95 координаты границы ГСК-2011 дата поступления статус лицензия СЛХ025834",
-                "заявка Лекын-Тальбейская площадь целевые показатели медь молибден золото серебро руды 100 млн т 500 тыс т 12 тыс т 12 т 100 т",
-                "заявка Лекын-Тальбейская площадь геологическое строение бедамельская серия антиклиналь Бедашорская синклиналь литология",
-                "фондовые материалы Лекын-Тальбейское месторождение результаты поисков р.Большая том 1 запасы C1 C2 бортовое содержание Cu 0,1 0,2 медь молибден золото серебро",
-                "фондовые материалы Лекын-Тальбейское месторождение рудные тела Главное Соседнее содержания меди молибдена плагиограниты оруденение не оконтурено по падению",
-                "фондовые материалы Лекын-Тальбейское месторождение технологические свойства руд извлечение меди молибдена коллективный медно-молибденовый концентрат",
-                "фондовые материалы Лекын-Тальбейское геологическое строение очетывисская свита андезибазальты андезиты туфы углеродистые сланцы диориты кварцевые диориты плагиограниты",
-                "Лекын-Тальбейская площадь заявка фондовые материалы сравнение подтверждение опровержение запасы геология литология технология инфраструктура"
-            ]
-        # Geological criteria query: keep multiple aspects explicit.
-        if any(x in low for x in ["критер", "литолог", "структур", "геохим", "аномал", "фланг"]):
-            return [
-                "Лекын-Тальбейское месторождение критерии фланги литология рудовмещающие породы бедамельская серия гидротермально-метасоматически измененные породы",
-                "Лекын-Тальбейское месторождение структурные критерии фланги разломы глубокого заложения оперяющие нарушения рудоконтролирующие структуры",
-                "Лекын-Тальбейское месторождение геохимические аномалии вторичные ореолы рассеяния Pb Zn Cu Ba литохимические аномалии Грабовой 1978",
-                "Лекын-Тальбейское месторождение геофизические критерии углеродистые сланцы ВП магнитные аномалии сопротивление пирротиновые руды",
-                "Лекын-Тальбейская структура результаты поисков р.Большая том 1 фланги перспективные участки критерии оруденение",
-                "Проект ГРР Лекын-Тальбейское 2025 критерии выделения перспективных участков фланги литология структуры геохимия"
-            ]
+        # No domain/object-specific hardcoded search plan.
+        # Query planning must remain generic and LLM-driven.
         return []
-
-    async def _rest_kb_query_once(self, query: str, *, token: str, top_k: int = 6) -> list[dict[str, Any]]:
-        kb_ids = [x.strip() for x in str(self.valves.DEFAULT_KNOWLEDGE_IDS or "").split(",") if x.strip() and x.strip() != "-"]
-        if not kb_ids:
-            return []
-        out: list[dict[str, Any]] = []
-        for kb_id in kb_ids:
-            payload = {
-                "collection_names": [kb_id],
-                "query": query,
-                "k": int(top_k),
-                "hybrid_bm25_weight": float(getattr(self.valves, "REST_PREFLIGHT_HYBRID_BM25_WEIGHT", 0.5)),
-            }
-            data = await self._rest_owui_request("POST", "/api/v1/retrieval/query/collection", token=token, json_body=payload)
-            for ch in self._rest_normalize_retrieval_results(data):
-                meta = ch.get("metadata") if isinstance(ch.get("metadata"), dict) else {}
-                out.append({
-                    "source": meta.get("source") or meta.get("name") or meta.get("file_name") or f"KB:{kb_id}",
-                    "content": ch.get("content", ""),
-                    "metadata": meta,
-                    "score": ch.get("score"),
-                    "collection_id": kb_id,
-                    "fact_query": query,
-                })
-        return self._dedupe_rest_results(out)
 
     def _evidence_group_from_query(self, query: str) -> str:
         low = str(query or "").lower()
@@ -806,11 +581,12 @@ class Pipe:
         return chunks
 
     def _filter_gis_projects_locally(self, data: Any, query: str, fallback_error: str = "") -> dict[str, Any]:
-        """Fallback for deployments that expose /list_projects but not /search_projects.
+        """Generic fallback for deployments with /list_projects but no /search_projects.
 
-        The GIS project ids/names may be Latin/transliterated while the user asks
-        in Cyrillic: "Лекын-Тальбейская" should match "LekynTalbey" and
-        "lekyn_new_data". Use fuzzy aliases instead of raw substring matching.
+        No object-specific aliases are used here. We do only generic normalization,
+        token overlap, and transliteration. If no match is found, return the full
+        project list so the LLM can inspect/choose instead of falsely concluding
+        that GIS has no relevant project.
         """
         projects = []
         if isinstance(data, dict):
@@ -822,7 +598,7 @@ class Pipe:
             projects = data
 
         qnorm = self._normalize_gis_search_text(query)
-        q_aliases = self._gis_query_aliases(query)
+        qtokens = {t for t in qnorm.split() if len(t) >= 4}
         scored: list[tuple[int, dict[str, Any]]] = []
         for pr in projects or []:
             if not isinstance(pr, dict):
@@ -831,17 +607,13 @@ class Pipe:
                 blob_raw = " ".join(str(pr.get(k) or "") for k in ["id", "name", "title", "description", "project_id"])
                 blob_raw += " " + json.dumps(pr, ensure_ascii=False)
             bnorm = self._normalize_gis_search_text(blob_raw)
+            btokens = set(bnorm.split())
             score = 0
-            for alias in q_aliases:
-                if alias and alias in bnorm:
-                    score += 10 if len(alias) >= 5 else 4
-            for token in qnorm.split():
-                if len(token) >= 4 and token in bnorm:
-                    score += 3
-            # Known common spelling for this object.
-            if any(a in qnorm for a in ["lekyn", "lekyntalbey", "talbey", "талбей", "тальбей"]):
-                if any(a in bnorm for a in ["lekyn", "lekyntalbey", "talbey", "lekynnewdata", "лекын", "талбей"]):
-                    score += 20
+            for token in qtokens:
+                if token in bnorm:
+                    score += 5
+                elif any(token in bt or bt in token for bt in btokens if len(bt) >= 4):
+                    score += 2
             if score > 0:
                 scored.append((score, pr))
         scored.sort(key=lambda x: -x[0])
@@ -851,14 +623,14 @@ class Pipe:
             "matched_projects": matched,
             "all_projects_count": len(projects or []),
             "available_projects": projects,
-            "note": "Server-side GIS search endpoints were unavailable; used /list_projects and fuzzy local filtering.",
+            "note": "Server-side GIS search endpoints were unavailable; used /list_projects and generic local token filtering. If matched_projects is empty, inspect available_projects instead of concluding absence.",
             "fallback_error": truncate_text(fallback_error, 500),
         }
 
     def _normalize_gis_search_text(self, text: str) -> str:
         t = str(text or "").lower().replace("ё", "е")
-        # Minimal transliteration for current project names; enough to bridge
-        # Лекын-Тальбейская <-> LekynTalbey.
+        # Generic Cyrillic -> Latin transliteration. This is not a project-specific
+        # alias table; it just lets Cyrillic queries compare with Latin IDs.
         table = {
             "а":"a","б":"b","в":"v","г":"g","д":"d","е":"e","ж":"zh","з":"z","и":"i","й":"y","к":"k","л":"l","м":"m","н":"n","о":"o","п":"p","р":"r","с":"s","т":"t","у":"u","ф":"f","х":"h","ц":"c","ч":"ch","ш":"sh","щ":"sch","ы":"y","э":"e","ю":"yu","я":"ya","ь":"","ъ":"",
         }
@@ -866,17 +638,7 @@ class Pipe:
         t = re.sub(r"[^a-z0-9а-я]+", " ", t)
         t = re.sub(r"\s+", " ", t).strip()
         compact = t.replace(" ", "")
-        return t + " " + compact
-
-    def _gis_query_aliases(self, query: str) -> list[str]:
-        norm = self._normalize_gis_search_text(query)
-        aliases = set([norm.replace(" ", "")])
-        for token in norm.split():
-            if len(token) >= 4:
-                aliases.add(token)
-        if any(x in norm for x in ["lekyn", "talbey", "talbej", "лекын", "талбей", "тальбей"]):
-            aliases.update(["lekyn", "talbey", "lekyntalbey", "lekyn talbey", "lekynnewdata", "lekyn new data", "лекын", "талбей"])
-        return [a for a in aliases if a]
+        return (t + " " + compact).strip()
 
     async def _rest_gis_request_first(self, candidates: list[dict[str, Any]]) -> Any:
         """Try several REST endpoint shapes for the same GIS operation.
@@ -1003,15 +765,17 @@ class Pipe:
         mcp_tools = await self._load_mcp_tools(event_emitter=event_emitter)
         tools.update(mcp_tools)
 
-        # v0.0.6-compatible REST agents exposed inside the native tool loop.
-        # This is the preferred hybrid architecture: the model chooses KB/Web/GIS
-        # by ordinary function calling instead of a separate REST preflight router.
+        # Expose helper REST Web/GIS tools and native-knowledge skilled search.
+        # Keep a reference to currently loaded OWUI tools so skilled_document_search
+        # can call native query_knowledge_files/search_knowledge_files internally.
+        self._current_loaded_tools = tools
+        self._current_extra_params = extra_params
         if getattr(self.valves, "INJECT_REST_AGENT_TOOLS", True):
             rest_tools = self._make_rest_agent_tools()
             for name, tool in rest_tools.items():
                 if name not in tools:
                     tools[name] = tool
-            await self._emit(event_emitter, "🧩 Injected REST agent tools into native loop: skilled_document_search, rest_kb_search, rest_web_search + 16 gis_* tools", done=False)
+            await self._emit(event_emitter, "🧩 Injected native helper tools: skilled_document_search, rest_web_search + 16 gis_* tools", done=False)
 
         # Backward-compatible fallbacks if explicitly needed. Avoid duplicates when
         # the new REST agent tools are already present.
@@ -1161,12 +925,6 @@ class Pipe:
     # ------------------------- REST agent native tools -------------------------
 
     def _make_rest_agent_tools(self) -> dict[str, dict[str, Any]]:
-        async def rest_kb_search(query: str, count: int = 8, __user__: Optional[dict[str, Any]] = None, __event_emitter__=None):
-            """Search OWUI default knowledge collections through the REST retrieval endpoint."""
-            token = self._rest_resolve_token(__user__)
-            results = await self._rest_kb_agent(query, token, __event_emitter__)
-            return {"results": results[: max(1, int(count))], "note": "REST KB search via /api/v1/retrieval/query/collection"}
-
         async def rest_web_search(query: str, count: int = 5, __user__: Optional[dict[str, Any]] = None, __event_emitter__=None):
             """Search the web through OpenWebUI REST web-search endpoint."""
             token = self._rest_resolve_token(__user__)
@@ -1174,163 +932,14 @@ class Pipe:
             return {"results": results[: max(1, int(count))], "note": "REST web search via OpenWebUI /api/v1/retrieval/process/web/search"}
 
         async def skilled_document_search(query: str, count: int = 18, __user__: Optional[dict[str, Any]] = None, __event_emitter__=None):
-            """Single-agent-style deep document search over OWUI KB collections."""
-            token = self._rest_resolve_token(__user__)
-            return await self._skilled_document_search_agent(query=query, token=token, event_emitter=__event_emitter__, max_results=count)
-
-        def c(method: str, path: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-            return {"method": method, "path": path, "payload": payload or {}}
-
-        async def gis_openapi():
-            """Return GIS REST OpenAPI schema if the api_server exposes it."""
-            return await self._rest_gis_request_first([
-                c("GET", "/openapi.json"),
-                c("GET", "/api/openapi.json"),
-            ])
-
-        async def gis_list_projects():
-            """List available GIS/ArcGIS projects."""
-            return await self._rest_gis_request_first([
-                c("POST", "/list_projects"),
-                c("GET", "/list_projects"),
-                c("POST", "/projects"),
-                c("GET", "/projects"),
-            ])
-
-        async def gis_get_project(project_id: str):
-            """Get project metadata/details by project_id."""
-            payload = {"project_id": project_id, "id": project_id}
-            return await self._rest_gis_request_first([
-                c("POST", "/get_project", payload),
-                c("POST", "/project", payload),
-                c("GET", f"/projects/{project_id}"),
-            ])
-
-        async def gis_get_project_summary(project_id: str):
-            """Get project summary: layers count, extent, attachments, service metadata."""
-            payload = {"project_id": project_id, "id": project_id}
-            return await self._rest_gis_request_first([
-                c("POST", "/get_project_summary", payload),
-                c("POST", "/project_summary", payload),
-                c("GET", f"/projects/{project_id}/summary"),
-            ])
-
-        async def gis_list_layers(project_id: str):
-            """List layers in a GIS project."""
-            payload = {"project_id": project_id, "id": project_id}
-            return await self._rest_gis_request_first([
-                c("POST", "/list_layers", payload),
-                c("POST", "/get_layers", payload),
-                c("POST", "/layers", payload),
-                c("GET", f"/projects/{project_id}/layers"),
-            ])
-
-        async def gis_get_layer(project_id: str, layer_id: str):
-            """Get layer metadata/schema by project_id and layer_id."""
-            payload = {"project_id": project_id, "layer_id": layer_id, "id": layer_id}
-            return await self._rest_gis_request_first([
-                c("POST", "/get_layer", payload),
-                c("POST", "/layer_info", payload),
-                c("GET", f"/projects/{project_id}/layers/{layer_id}"),
-            ])
-
-        async def gis_query_layer_features(project_id: str, layer_id: str, where: str = "1=1", limit: int = 50, out_fields: str = "*"):
-            """Query features/attributes from a project layer."""
-            payload = {"project_id": project_id, "layer_id": layer_id, "where": where, "limit": limit, "out_fields": out_fields}
-            return await self._rest_gis_request_first([
-                c("POST", "/query_layer_features", payload),
-                c("POST", "/query_layer", payload),
-                c("POST", "/layer_features", payload),
-                c("GET", f"/projects/{project_id}/layers/{layer_id}/query", payload),
-            ])
-
-        async def gis_get_feature(project_id: str, layer_id: str, feature_id: str):
-            """Get one GIS feature by id/object id."""
-            payload = {"project_id": project_id, "layer_id": layer_id, "feature_id": feature_id, "object_id": feature_id}
-            return await self._rest_gis_request_first([
-                c("POST", "/get_feature", payload),
-                c("POST", "/feature", payload),
-                c("GET", f"/projects/{project_id}/layers/{layer_id}/features/{feature_id}"),
-            ])
-
-        async def gis_get_layer_statistics(project_id: str, layer_id: str, field: Optional[str] = None):
-            """Get statistics/summary for layer attributes."""
-            payload = {"project_id": project_id, "layer_id": layer_id, "field": field}
-            return await self._rest_gis_request_first([
-                c("POST", "/get_layer_statistics", payload),
-                c("POST", "/layer_statistics", payload),
-                c("POST", "/statistics", payload),
-                c("GET", f"/projects/{project_id}/layers/{layer_id}/statistics", payload),
-            ])
-
-        async def gis_list_attachments(project_id: str, layer_id: Optional[str] = None, feature_id: Optional[str] = None):
-            """List GIS project/layer/feature attachments."""
-            payload = {"project_id": project_id, "layer_id": layer_id, "feature_id": feature_id}
-            return await self._rest_gis_request_first([
-                c("POST", "/list_attachments", payload),
-                c("POST", "/attachments", payload),
-                c("GET", f"/projects/{project_id}/attachments", payload),
-            ])
-
-        async def gis_get_attachment(project_id: str, attachment_id: str, layer_id: Optional[str] = None, feature_id: Optional[str] = None):
-            """Get attachment metadata/content reference."""
-            payload = {"project_id": project_id, "attachment_id": attachment_id, "layer_id": layer_id, "feature_id": feature_id}
-            return await self._rest_gis_request_first([
-                c("POST", "/get_attachment", payload),
-                c("POST", "/attachment", payload),
-                c("GET", f"/attachments/{attachment_id}", payload),
-            ])
-
-        async def gis_search_projects(query: str):
-            """Search projects by name/id/description.
-
-            Many current deployments expose only /list_projects, not
-            /search_projects. Try server-side search first, then gracefully
-            fallback to list_projects and filter locally so the model can still
-            discover project ids instead of stopping on 404.
-            """
-            payload = {"query": query, "q": query}
-            try:
-                return await self._rest_gis_request_first([
-                    c("POST", "/search_projects", payload),
-                    c("POST", "/find_projects", payload),
-                    c("GET", "/projects/search", payload),
-                ])
-            except Exception as exc:
-                data = await gis_list_projects()
-                return self._filter_gis_projects_locally(data, query, fallback_error=str(exc))
-
-        async def gis_search_layers(project_id: str, query: str):
-            """Search layers in a project by name/type/fields."""
-            payload = {"project_id": project_id, "query": query, "q": query}
-            return await self._rest_gis_request_first([
-                c("POST", "/search_layers", payload),
-                c("POST", "/find_layers", payload),
-                c("GET", f"/projects/{project_id}/layers/search", payload),
-            ])
-
-        async def gis_get_project_extent(project_id: str):
-            """Get project spatial extent / bounding box / CRS."""
-            payload = {"project_id": project_id, "id": project_id}
-            return await self._rest_gis_request_first([
-                c("POST", "/get_project_extent", payload),
-                c("POST", "/project_extent", payload),
-                c("GET", f"/projects/{project_id}/extent"),
-            ])
-
-        async def gis_get_project_metadata(project_id: str):
-            """Get raw project metadata, service urls, CRS, layers, attachments flags."""
-            payload = {"project_id": project_id, "id": project_id}
-            return await self._rest_gis_request_first([
-                c("POST", "/get_project_metadata", payload),
-                c("POST", "/project_metadata", payload),
-                c("POST", "/metadata", payload),
-                c("GET", f"/projects/{project_id}/metadata"),
-            ])
-
-        async def gis_api_request(endpoint: str, payload: Optional[dict[str, Any]] = None, method: str = "POST"):
-            """Generic GIS REST endpoint call for endpoints not covered by dedicated tools."""
-            return await self._rest_gis_request(method.upper(), endpoint, json_body=payload or {})
+            """Single-agent-style deep document search using native OWUI knowledge tools only."""
+            return await self._skilled_document_search_native_agent(
+                query=query,
+                tools_dict=getattr(self, "_current_loaded_tools", {}),
+                extra_params=getattr(self, "_current_extra_params", {}),
+                event_emitter=__event_emitter__,
+                max_results=count,
+            )
 
         def tool(name: str, desc: str, props: dict[str, Any], required: Optional[list[str]], fn):
             schema = {"type": "object", "properties": props}
@@ -1343,12 +952,11 @@ class Pipe:
         obj = lambda desc: {"type": "object", "description": desc, "default": {}}
 
         return {
-            "rest_kb_search": tool("rest_kb_search", "Search internal/fund/project knowledge collections via OWUI REST retrieval. Use for KB, фондовые данные, internal documents, reports, project documentation, geological criteria from documents. For deep research, call it with several focused queries or use it together with query_knowledge_files; do not rely on the first result only.", {"query": string("Specific search query for the knowledge base."), "count": integer("Maximum returned chunks.", 8)}, ["query"], rest_kb_search),
             "rest_web_search": tool("rest_web_search", "Search public web via OpenWebUI REST web-search endpoint. Use for current/public/external facts or when KB evidence is insufficient.", {"query": string("Web search query."), "count": integer("Maximum returned sources.", 5)}, ["query"], rest_web_search),
-            "skilled_document_search": tool("skilled_document_search", "Single-agent-style deep document search over OWUI KB collections. Use first for complex document research, criteria extraction, synthesis, interpretation, or multi-part questions. Internally generates several focused queries and returns diversified evidence; do not use only the first document.", {"query": string("Full research question to investigate in the documents."), "count": integer("Maximum evidence chunks returned.", 18)}, ["query"], skilled_document_search),
+            "skilled_document_search": tool("skilled_document_search", "Single-agent-style deep document search using OpenWebUI native knowledge tools query_knowledge_files and search_knowledge_files. Use first for complex document research, criteria extraction, synthesis, interpretation, or multi-part questions. Internally generates several focused queries and returns diversified evidence; do not rely on the first matching document.", {"query": string("Full research question to investigate in the documents."), "count": integer("Maximum evidence chunks returned.", 18)}, ["query"], skilled_document_search),
             "gis_openapi": tool("gis_openapi", "Inspect GIS REST OpenAPI schema to discover exact endpoint names available on this deployment.", {}, [], gis_openapi),
             "gis_list_projects": tool("gis_list_projects", "List available GIS/ArcGIS projects.", {}, [], gis_list_projects),
-            "gis_get_project": tool("gis_get_project", "Get project metadata/details by project_id.", {"project_id": string("GIS project id, e.g. LekynTalbey or lekyn_new_data.")}, ["project_id"], gis_get_project),
+            "gis_get_project": tool("gis_get_project", "Get project metadata/details by project_id.", {"project_id": string("GIS project id.")}, ["project_id"], gis_get_project),
             "gis_get_project_summary": tool("gis_get_project_summary", "Get project summary: layers count, extent, attachments and service metadata.", {"project_id": string("GIS project id.")}, ["project_id"], gis_get_project_summary),
             "gis_list_layers": tool("gis_list_layers", "List GIS layers in a project.", {"project_id": string("GIS project id.")}, ["project_id"], gis_list_layers),
             "gis_get_layer": tool("gis_get_layer", "Get layer metadata/schema by project_id and layer_id.", {"project_id": string("GIS project id."), "layer_id": string("Layer id/name.")}, ["project_id", "layer_id"], gis_get_layer),
@@ -1357,7 +965,7 @@ class Pipe:
             "gis_get_layer_statistics": tool("gis_get_layer_statistics", "Get statistics/summary for layer attributes.", {"project_id": string("GIS project id."), "layer_id": string("Layer id/name."), "field": string("Optional field name.")}, ["project_id", "layer_id"], gis_get_layer_statistics),
             "gis_list_attachments": tool("gis_list_attachments", "List project/layer/feature attachments.", {"project_id": string("GIS project id."), "layer_id": string("Optional layer id/name."), "feature_id": string("Optional feature id.")}, ["project_id"], gis_list_attachments),
             "gis_get_attachment": tool("gis_get_attachment", "Get attachment metadata/content reference.", {"project_id": string("GIS project id."), "attachment_id": string("Attachment id."), "layer_id": string("Optional layer id/name."), "feature_id": string("Optional feature id.")}, ["project_id", "attachment_id"], gis_get_attachment),
-            "gis_search_projects": tool("gis_search_projects", "Search GIS projects by name/id/description.", {"query": string("Search query, e.g. Лекын-Тальбейская.")}, ["query"], gis_search_projects),
+            "gis_search_projects": tool("gis_search_projects", "Search GIS projects by name/id/description.", {"query": string("Search query.")}, ["query"], gis_search_projects),
             "gis_search_layers": tool("gis_search_layers", "Search layers in a project by name/type/field.", {"project_id": string("GIS project id."), "query": string("Layer search query, e.g. faults, geology, geochemistry, wells.")}, ["project_id", "query"], gis_search_layers),
             "gis_get_project_extent": tool("gis_get_project_extent", "Get project spatial extent / bounding box / CRS.", {"project_id": string("GIS project id.")}, ["project_id"], gis_get_project_extent),
             "gis_get_project_metadata": tool("gis_get_project_metadata", "Get raw project metadata, service URLs, CRS, layers and attachment flags.", {"project_id": string("GIS project id.")}, ["project_id"], gis_get_project_metadata),
@@ -1501,7 +1109,7 @@ class Pipe:
         return (
             "This is a deep document-research task. Do not finalize yet. "
             f"Progress: iterations={iteration}/{min_iterations}, content_tool_calls={content_tool_calls}/{min_content_calls}, source_candidates={source_count}/{min_source_count}. "
-            "Continue with focused evidence gathering: use query_knowledge_files or rest_kb_search with different focused queries, cross-check multiple chunks/documents, and prefer content-level evidence over filename search. "
+            "Continue with focused evidence gathering: use query_knowledge_files with different focused queries and search_knowledge_files for filename discovery, cross-check multiple chunks/documents, and prefer content-level evidence over filename search. "
             "If the same document keeps appearing, try a different focused query for another aspect of the user's question."
         )
 
@@ -1620,7 +1228,7 @@ class Pipe:
         metadata_only = ["list_knowledge", "search_knowledge_bases", "query_knowledge_bases"]
         if any(x in n for x in metadata_only):
             return False
-        return any(x in n for x in ["skilled_document", "rest_kb", "rest_web", "rest_gis", "knowledge_files", "view_knowledge", "view_file", "fetch", "web", "gis", "arcgis", "layer", "project"])
+        return any(x in n for x in ["skilled_document", "rest_web", "rest_gis", "knowledge_files", "view_knowledge", "view_file", "fetch", "web", "gis", "arcgis", "layer", "project"])
 
     def _collect_sources(self, tool_name: str, args: dict[str, Any], raw: Any, text: str, extra_params: dict[str, Any]) -> None:
         if not getattr(self.valves, "COLLECT_TOOL_SOURCES", True):
@@ -1718,7 +1326,7 @@ class Pipe:
 
     def _query_entity_terms(self, query: str) -> list[str]:
         q = str(query or "").lower()
-        # Remove generic research terms; keep object names like лекын/тальбей.
+        # Remove generic research terms; keep likely object/entity names.
         stop = {
             "какие", "конкретные", "геологические", "критерии", "литология", "структуры",
             "геохимические", "аномалии", "использовались", "выделения", "перспективных",
@@ -1733,8 +1341,7 @@ class Pipe:
             t = t.strip("-_")
             if not t or t in stop:
                 continue
-            # Split compounds while preserving the compound. Лекын-Тальбейское
-            # should create both лекын and тальбейское.
+            # Split hyphenated compounds while preserving the compound.
             parts = [t]
             if "-" in t:
                 parts.extend([p for p in t.split("-") if len(p) >= 4])
@@ -1775,7 +1382,7 @@ class Pipe:
         tool = str(src.get("tool", "")).lower()
         title = str(src.get("title") or "")
         # Prefer actual document chunks over search/list metadata.
-        if "rest_kb_agent" in tool or "query_knowledge_files" in tool or "view_knowledge" in tool or "view_file" in tool:
+        if "query_knowledge_files" in tool or "view_knowledge" in tool or "view_file" in tool:
             rank = 0
         elif "web" in tool or "fetch" in tool or str(src.get("url") or ""):
             rank = 1
@@ -1800,8 +1407,7 @@ class Pipe:
                 continue
             if self._source_is_title_only(src):
                 continue
-            # For object-specific queries, avoid citing unrelated chunks, e.g.
-            # Заявка Марекан.pdf for a Лекын-Тальбейское question.
+            # For object-specific queries, avoid citing unrelated chunks.
             if not self._source_matches_query_entity(src, fallback_query=query):
                 continue
             cleaned.append(src)
