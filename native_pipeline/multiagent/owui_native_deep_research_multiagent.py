@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.6.3-kb-scoped-query
+version: 0.6.4-agent-history-dialogue
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
@@ -8,7 +8,8 @@ Clean multi-agent Pipe.
 Design:
 - Main agent sees 3 specialist tools: kb_agent, gis_agent, web_agent.
 - Main agent always remains the router/orchestrator; explicit scopes only limit which specialist tools it can call.
-- Specialists receive the original user request so they keep their own plan/search/analyze loop.
+- Specialists receive the original user request and maintain per-chat history_dialogue.
+- Four independent dialogue histories are kept: main_agent, kb_agent, gis_agent, web_agent.
 - Underlying OpenWebUI/native helper tools are retained, but exposed only inside specialists.
 - KB agent uses the user-provided geology analyst prompt.
 - No legacy single-agent prompt block.
@@ -30,7 +31,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 
-VERSION = "0.6.3-kb-scoped-query"
+VERSION = "0.6.4-agent-history-dialogue"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -83,6 +84,10 @@ class Pipe:
             "KB_AUTO_SCOPE_MAX_FILE_IDS": 8,
             "INJECT_REST_AGENT_TOOLS": True,
             "REST_PREFLIGHT_WEB_ENDPOINT": "/api/v1/retrieval/process/web/search",
+            "AGENT_HISTORY_ENABLED": True,
+            "AGENT_HISTORY_MAX_MESSAGES": 16,
+            "AGENT_HISTORY_ITEM_MAX_CHARS": 1800,
+            "AGENT_HISTORY_CONTEXT_MAX_CHARS": 10000,
         }
 
         def __getattr__(self, name: str) -> Any:
@@ -95,6 +100,9 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = f"OWUI Native Deep Research v{VERSION}"
         self.valves = self.Valves()
+        # Per-chat dialogue memory for the four agents. This intentionally stores
+        # dialogue only (user/task text + assistant result), not structured agent state.
+        self._agent_history_dialogues: dict[str, dict[str, list[dict[str, str]]]] = {}
         self._debug("initialized", {"version": VERSION, "model": self.valves.LLM_MODEL})
 
     def pipes(self):
@@ -122,6 +130,8 @@ class Pipe:
         metadata = __metadata__ or body.get("metadata", {}) or {}
         messages = __messages__ or body.get("messages", []) or []
         query = self._latest_user_message(messages)
+        session_key = self._session_key(body, metadata, __chat_id__)
+        self._ensure_agent_history_dialogues(session_key)
 
         if self._is_title_generation_task(query):
             yield json.dumps({"title": "🔎 Research"}, ensure_ascii=False)
@@ -152,6 +162,7 @@ class Pipe:
             ),
             "__tool_sources__": [],
             "__latest_user_query__": query,
+            "__session_key__": session_key,
         }
 
         underlying_tools = await self._load_underlying_tools(
@@ -175,7 +186,7 @@ class Pipe:
 
         await self._emit(
             __event_emitter__,
-            f"🧠 Main agent routing to specialist set: {', '.join(sorted(specialist_tools))}; underlying tools retained: {len(underlying_tools)}",
+            f"🧠 Main agent routing to specialist set: {', '.join(sorted(specialist_tools))}; underlying tools retained: {len(underlying_tools)}; history_dialogue enabled",
             done=False,
         )
 
@@ -228,6 +239,89 @@ class Pipe:
 
     def _format_prompt(self, prompt: str) -> str:
         return prompt.replace("{{CURRENT_DATETIME}}", self._current_datetime())
+
+
+    # ------------------------------------------------------------------
+    # Agent dialogue history
+    # ------------------------------------------------------------------
+
+    def _session_key(self, body: dict, metadata: dict[str, Any], chat_id: Optional[str]) -> str:
+        key = chat_id or (metadata or {}).get("chat_id") or (body or {}).get("chat_id")
+        if key:
+            return str(key)
+        # If OpenWebUI does not provide a chat_id, avoid leaking history between chats.
+        return "ephemeral:" + str(uuid.uuid4())
+
+    def _ensure_agent_history_dialogues(self, session_key: str) -> dict[str, list[dict[str, str]]]:
+        if session_key not in self._agent_history_dialogues:
+            self._agent_history_dialogues[session_key] = {
+                "main_agent": [],
+                "kb_agent": [],
+                "gis_agent": [],
+                "web_agent": [],
+            }
+        else:
+            for name in ("main_agent", "kb_agent", "gis_agent", "web_agent"):
+                self._agent_history_dialogues[session_key].setdefault(name, [])
+        return self._agent_history_dialogues[session_key]
+
+    def _get_agent_history_dialogue(self, agent_name: str, extra_params: dict[str, Any]) -> list[dict[str, str]]:
+        if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
+            return []
+        session_key = str(extra_params.get("__session_key__") or "")
+        if not session_key:
+            return []
+        histories = self._ensure_agent_history_dialogues(session_key)
+        return histories.setdefault(agent_name, [])
+
+    def _history_input_from_messages(self, messages: list[dict[str, Any]]) -> str:
+        for m in reversed(messages or []):
+            if isinstance(m, dict) and m.get("role") == "user" and m.get("content"):
+                return str(m.get("content") or "")
+        return ""
+
+    def _agent_history_context_messages(self, agent_name: str, extra_params: dict[str, Any]) -> list[dict[str, str]]:
+        history = self._get_agent_history_dialogue(agent_name, extra_params)
+        if not history:
+            return []
+        max_chars = int(getattr(self.valves, "AGENT_HISTORY_CONTEXT_MAX_CHARS", 10000))
+        lines: list[str] = []
+        total = 0
+        # Keep the newest turns, but preserve their order in the prompt.
+        for item in reversed(history):
+            role = item.get("role", "assistant")
+            content = str(item.get("content") or "")
+            line = f"{role}: {content}"
+            if total + len(line) > max_chars:
+                break
+            lines.append(line)
+            total += len(line)
+        if not lines:
+            return []
+        lines.reverse()
+        context = (
+            f"Previous {agent_name} history_dialogue for this chat. "
+            "Use it for continuity and to avoid repeating already completed searches. "
+            "It is dialogue memory, not a source citation and not structured state.\n"
+            + "\n".join(lines)
+        )
+        return [{"role": "system", "content": context}]
+
+    def _append_agent_history_dialogue(self, agent_name: str, extra_params: dict[str, Any], user_text: str, assistant_text: str) -> None:
+        if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
+            return
+        session_key = str(extra_params.get("__session_key__") or "")
+        if not session_key:
+            return
+        history = self._get_agent_history_dialogue(agent_name, extra_params)
+        limit = int(getattr(self.valves, "AGENT_HISTORY_ITEM_MAX_CHARS", 1800))
+        if user_text:
+            history.append({"role": "user", "content": truncate_text(user_text, limit)})
+        if assistant_text:
+            history.append({"role": "assistant", "content": truncate_text(assistant_text, limit)})
+        max_messages = int(getattr(self.valves, "AGENT_HISTORY_MAX_MESSAGES", 16))
+        if max_messages > 0 and len(history) > max_messages:
+            del history[:-max_messages]
 
     def _main_agent_prompt(self) -> str:
         return self._format_prompt(
@@ -681,7 +775,14 @@ If no reliable source is found, say "No data available for [X]".
         event_emitter,
         max_iterations: int,
     ) -> dict[str, Any]:
-        current_messages = [{"role": "system", "content": system_prompt}, *self._strip_tool_messages(messages)]
+        history_context = self._agent_history_context_messages(agent_name, extra_params)
+        stripped_messages = self._strip_tool_messages(messages)
+        current_messages = [
+            {"role": "system", "content": system_prompt},
+            *history_context,
+            *stripped_messages,
+        ]
+        history_input = self._history_input_from_messages(stripped_messages)
         tools_param = self._build_openai_tools_param(tools_dict)
         executed: dict[str, int] = {}
 
@@ -698,6 +799,7 @@ If no reliable source is found, say "No data available for [X]".
             tool_calls = self._extract_tool_calls(msg)
             if not tool_calls:
                 current_messages.append({"role": "assistant", "content": content})
+                self._append_agent_history_dialogue(agent_name, extra_params, history_input, content)
                 return {"content": content, "messages": current_messages}
 
             current_messages.append({"role": "assistant", "content": content or None, "tool_calls": tool_calls})
@@ -732,6 +834,7 @@ If no reliable source is found, say "No data available for [X]".
         current_messages.append({"role": "user", "content": "Maximum iterations reached. Provide the best answer from evidence gathered so far."})
         content = await self._final_without_tools(current_messages)
         current_messages.append({"role": "assistant", "content": content})
+        self._append_agent_history_dialogue(agent_name, extra_params, history_input, content)
         return {"content": content, "messages": current_messages}
 
     async def _execute_tool_call(self, tc: dict[str, Any], tools_dict: dict[str, Any], extra_params: dict[str, Any], event_emitter) -> dict[str, Any]:
