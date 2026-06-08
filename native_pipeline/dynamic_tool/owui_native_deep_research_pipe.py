@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.4.5-llm-intent-router
+version: 0.4.6-kb-discovery-first
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe.
@@ -15,6 +15,7 @@ Design:
 - Fixes citation events for direct string final answers.
 - Fixes gis_search_layers fallback by adding _filter_gis_layers_locally.
 - Adds LLM-first intent routing for lazy fallback REST web/GIS helper injection, with keyword fallback.
+- Adds KB discovery-first policy: filename discovery before broad semantic evidence retrieval.
 """
 
 from __future__ import annotations
@@ -49,7 +50,7 @@ class Pipe:
         LLM_API_KEY: str = Field(default="EMPTY")
         LLM_MODEL: str = Field(default="Qwen/Qwen3.5-35B-A3B-GPTQ-Int4")
         LLM_TEMPERATURE: float = Field(default=0.15)
-        MAX_ITERATIONS: int = Field(default=5)
+        MAX_ITERATIONS: int = Field(default=6)
         STREAM_FINAL_ANSWER: bool = Field(default=True)
         IGNORE_ATTACHED_CHAT_FILES: bool = Field(default=True)
         AVAILABLE_TOOL_IDS: str = Field(
@@ -72,8 +73,9 @@ class Pipe:
                 "Use native tool calls only. Never print <tool_call> blocks in the final answer.\n"
                 "Before calling tools, decide the minimal tool family needed for the latest user request; do not use tools when the answer does not need external evidence.\n"
                 "For knowledge-base/document questions, use OpenWebUI native knowledge tools directly: "
-                "query_knowledge_files for semantic evidence chunks and search_knowledge_files for filename discovery. "
-                "Prefer 3-6 high-quality KB chunks over broad count=10-15 searches. Start with filename discovery when the user mentions a document/project name, then query focused evidence. Do not repeat broad KB queries after useful evidence has been found. "
+                "search_knowledge_files for filename/document discovery and query_knowledge_files for focused semantic evidence chunks. "
+                "Use a discovery-first KB workflow: when the request contains several named entities, place names, project names, or document-like terms, call search_knowledge_files first, then derive shorter follow-up query_knowledge_files queries from the returned filenames/entities/snippets. "
+                "Prefer count=3-6 for KB evidence retrieval; avoid broad count=10-15 query_knowledge_files calls unless earlier focused retrieval was clearly insufficient. "
                 "Do not use REST KB endpoints; no rest_kb_search exists. Do not stop after the first matching document if the user asks for a detailed comparison or research report; issue focused follow-up native KB queries yourself when coverage is weak.\n"
                 "For web/public/current facts, use web tools or rest_web_search if web tools are not otherwise visible.\n"
                 "For GIS/ArcGIS tasks, use gis_* tools. If search by name fails, list projects and choose the closest project id/name from returned projects, then inspect summaries/layers/features. Do not stop at project metadata when the user asks for geospatial interpretation.\n"
@@ -83,12 +85,13 @@ class Pipe:
             ),
             "MAX_SAME_TOOL_SIGNATURE_CALLS": 2,
             "FORCE_FINAL_AFTER_INFORMATIVE_ROUND": False,
-            "FORCE_FINAL_AFTER_KB_ROUND": True,
+            "KB_DISCOVERY_FIRST": True,
             "KB_QUERY_MAX_COUNT": 6,
             "KB_SEARCH_MAX_COUNT": 6,
-            "MAX_KB_QUERY_CALLS": 2,
+            "MAX_KB_QUERY_CALLS": 3,
             "MAX_KB_SEARCH_CALLS": 2,
-            "FILTER_NOISE_NATIVE_TOOLS": True,
+            "KB_BROAD_QUERY_MIN_CHARS": 90,
+            "KB_BROAD_QUERY_MIN_TERMS": 7,
             "TOOL_RESULT_MAX_CHARS": 30000,
             "MIN_INFORMATIVE_TOOL_CHARS": 80,
             "INJECT_REST_AGENT_TOOLS": True,
@@ -96,7 +99,6 @@ class Pipe:
             "USE_LLM_INTENT_ROUTER": True,
             "LLM_INTENT_ROUTER_MAX_TOKENS": 160,
             "LLM_INTENT_ROUTER_TIMEOUT_SECONDS": 30.0,
-            "LLM_INTENT_ROUTER_MIN_CONFIDENCE": 0.70,
             "REST_PREFLIGHT_WEB_ENDPOINT": "/api/v1/retrieval/process/web/search",
             "ENABLE_MCP_TOOL_DISCOVERY": False,
             "MCP_SERVER_URLS": "http://gis-mcp-server:8000,http://172.17.0.1:10002,http://127.0.0.1:10002",
@@ -130,7 +132,7 @@ class Pipe:
         self._debug(
             "initialized",
             {
-                "version": "0.4.5",
+                "version": "0.4.6",
                 "LLM_BASE_URL": self.valves.LLM_BASE_URL,
                 "LLM_MODEL": self.valves.LLM_MODEL,
             },
@@ -366,10 +368,6 @@ class Pipe:
         if getattr(self.valves, "ENABLE_MCP_TOOL_DISCOVERY", False):
             mcp_tools = await self._load_mcp_tools(event_emitter=event_emitter)
             tools.update(mcp_tools)
-
-        tools = self._filter_noise_native_tools_for_query(
-            tools, query, event_emitter=event_emitter
-        )
 
         helper_intent = await self._infer_helper_tool_intent(
             query, event_emitter=event_emitter
@@ -872,9 +870,13 @@ class Pipe:
         current_messages = self._build_agent_messages(messages)
         tools_param = self._build_openai_tools_param(tools_dict)
         executed: dict[str, int] = {}
-        policy_counts: dict[str, int] = {}
+        policy_counts: dict[str, Any] = {
+            "kb_discovery_seen": False,
+            "kb_guidance_sent": False,
+            "kb_query": 0,
+            "kb_search": 0,
+        }
         useful_content_tool_seen = False
-        kb_content_tool_seen = False
 
         for iteration in range(1, max(1, int(self.valves.MAX_ITERATIONS)) + 1):
             await self._emit(
@@ -913,13 +915,12 @@ class Pipe:
             )
             filtered = []
             for tc in tool_calls:
-                name = self._tool_call_name(tc)
-                args = self._tool_call_args(tc)
-                tc = await self._apply_tool_call_policy(
-                    tc, name, args, policy_counts, event_emitter
+                tc = await self._apply_kb_tool_call_policy(
+                    tc, tools_dict, extra_params, policy_counts, event_emitter
                 )
-                if tc is None:
+                if not tc:
                     continue
+                name = self._tool_call_name(tc)
                 args = self._tool_call_args(tc)
                 sig = (
                     name
@@ -945,17 +946,31 @@ class Pipe:
                     }
                 )
                 continue
+            post_tool_guidance: list[dict[str, str]] = []
             for tc in filtered:
                 result = await self._execute_tool_call(
                     tc, tools_dict, extra_params, event_emitter
                 )
                 text = result.get("content", "")
-                if self._is_content_evidence_tool(result.get("tool_name", "")) and len(
-                    str(text)
-                ) >= getattr(self.valves, "MIN_INFORMATIVE_TOOL_CHARS", 80):
+                informative = len(str(text)) >= getattr(
+                    self.valves, "MIN_INFORMATIVE_TOOL_CHARS", 80
+                )
+                if self._is_content_evidence_tool(result.get("tool_name", "")) and informative:
                     useful_content_tool_seen = True
-                    if self._is_kb_tool_name(result.get("tool_name", "")):
-                        kb_content_tool_seen = True
+                if self._is_kb_search_tool_name(result.get("tool_name", "")) and informative:
+                    policy_counts["kb_discovery_seen"] = True
+                    if not policy_counts.get("kb_guidance_sent"):
+                        policy_counts["kb_guidance_sent"] = True
+                        post_tool_guidance.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "KB discovery is complete. For the next KB evidence step, derive short, focused "
+                                    "query_knowledge_files queries from the returned filenames/entities/snippets. "
+                                    "Avoid reusing the original broad user query. Use count between 3 and 6 unless coverage is clearly weak."
+                                ),
+                            }
+                        )
                 current_messages.append(
                     {
                         "role": "tool",
@@ -963,16 +978,7 @@ class Pipe:
                         "content": self._compact_tool_result(text),
                     }
                 )
-            if kb_content_tool_seen and getattr(
-                self.valves, "FORCE_FINAL_AFTER_KB_ROUND", True
-            ):
-                current_messages.append(
-                    {
-                        "role": "user",
-                        "content": "You have collected useful knowledge-base evidence. Stop searching now and provide the final answer with inline citations if citation numbers are provided. Mention any remaining uncertainty instead of issuing more broad KB queries.",
-                    }
-                )
-                return {"kind": "final_request", "messages": current_messages}
+            current_messages.extend(post_tool_guidance)
             if useful_content_tool_seen and getattr(
                 self.valves, "FORCE_FINAL_AFTER_INFORMATIVE_ROUND", False
             ):
@@ -1119,63 +1125,48 @@ class Pipe:
             ]
         )
 
+    def _is_kb_query_tool_name(self, name: str) -> bool:
+        return "query_knowledge_files" in str(name or "").lower()
 
-    # ------------------------- Tool policy / pruning -------------------------
+    def _is_kb_search_tool_name(self, name: str) -> bool:
+        return "search_knowledge_files" in str(name or "").lower()
 
-    def _filter_noise_native_tools_for_query(
-        self, tools: dict[str, Any], query: str, event_emitter=None
-    ) -> dict[str, Any]:
-        """Hide unrelated native/builtin tools unless the user explicitly asks.
+    def _is_kb_tool_name(self, name: str) -> bool:
+        n = str(name or "").lower()
+        return self._is_kb_query_tool_name(n) or self._is_kb_search_tool_name(n) or "view_knowledge" in n or "view_file" in n
 
-        The system prompt alone is not enough: if view_note/create_automation/etc.
-        are exposed, tool-capable models may still pick them. This keeps KB/GIS/web
-        routing cleaner and reduces the tool schema shown to the model.
-        """
-        if not getattr(self.valves, "FILTER_NOISE_NATIVE_TOOLS", True):
-            return tools
-        q = (query or "").lower()
-
-        wants_notes = any(x in q for x in ["note", "notes", "заметка", "заметки", "笔记", "便签"])
-        wants_automation = any(x in q for x in ["automation", "automations", "remind", "reminder", "task", "tasks", "напомни", "задач", "提醒", "任务"])
-        wants_time = any(x in q for x in ["timestamp", "current time", "unix time", "время", "таймстамп", "时间", "时间戳"])
-        wants_calendar = any(x in q for x in ["calendar", "event", "meeting", "календар", "встреч", "日历", "会议"])
-
-        def keep(name: str) -> bool:
-            n = str(name or "").lower()
-            if ("note" in n or "notes" in n) and not wants_notes:
-                return False
-            if any(x in n for x in ["automation", "automations", "reminder"]):
-                return wants_automation
-            if re.search(r"(^|_)tasks?($|_)", n) and not wants_automation:
-                return False
-            if "timestamp" in n and not wants_time:
-                return False
-            if any(x in n for x in ["calendar", "event"]):
-                return wants_calendar
-            if any(x in n for x in ["memory", "channel", "chat", "image", "code"]):
-                return False
-            return True
-
-        filtered = {k: v for k, v in (tools or {}).items() if keep(k)}
-        removed = len(tools or {}) - len(filtered)
-        if removed:
-            # Fire-and-forget best effort; caller is async but this helper is sync.
-            self._debug("filtered_noise_native_tools", {"removed": removed})
-        return filtered
-
-    async def _apply_tool_call_policy(
+    async def _apply_kb_tool_call_policy(
         self,
         tc: dict[str, Any],
-        name: str,
-        args: dict[str, Any],
-        policy_counts: dict[str, int],
+        tools_dict: dict[str, Any],
+        extra_params: dict[str, Any],
+        policy_counts: dict[str, Any],
         event_emitter,
     ) -> Optional[dict[str, Any]]:
-        """Clamp expensive KB calls and stop repeated broad retrieval."""
-        n = str(name or "").lower()
-        if "query_knowledge_files" in n:
+        """Apply KB-only discovery-first and cheap-query policy before execution."""
+        name = self._tool_call_name(tc)
+        args = self._tool_call_args(tc)
+        if not self._is_kb_tool_name(name):
+            return tc
+
+        if self._is_kb_query_tool_name(name):
+            if (
+                getattr(self.valves, "KB_DISCOVERY_FIRST", True)
+                and not policy_counts.get("kb_discovery_seen")
+                and self._has_tool_available("search_knowledge_files", tools_dict, extra_params)
+                and self._should_kb_discover_first(args)
+            ):
+                search_args = self._kb_discovery_args(args)
+                policy_counts["kb_search"] = policy_counts.get("kb_search", 0) + 1
+                await self._emit(
+                    event_emitter,
+                    "🧭 KB discovery-first: replacing broad query_knowledge_files with search_knowledge_files",
+                    done=False,
+                )
+                return self._replace_tool_call_function(tc, "search_knowledge_files", search_args)
+
             policy_counts["kb_query"] = policy_counts.get("kb_query", 0) + 1
-            max_calls = int(getattr(self.valves, "MAX_KB_QUERY_CALLS", 2))
+            max_calls = int(getattr(self.valves, "MAX_KB_QUERY_CALLS", 3))
             if policy_counts["kb_query"] > max_calls:
                 await self._emit(
                     event_emitter,
@@ -1183,14 +1174,11 @@ class Pipe:
                     done=False,
                 )
                 return None
-            return await self._clamp_tool_count(
-                tc,
-                args,
-                int(getattr(self.valves, "KB_QUERY_MAX_COUNT", 6)),
-                "query_knowledge_files",
-                event_emitter,
+            return await self._clamp_kb_count(
+                tc, args, int(getattr(self.valves, "KB_QUERY_MAX_COUNT", 6)), "query_knowledge_files", event_emitter
             )
-        if "search_knowledge_files" in n:
+
+        if self._is_kb_search_tool_name(name):
             policy_counts["kb_search"] = policy_counts.get("kb_search", 0) + 1
             max_calls = int(getattr(self.valves, "MAX_KB_SEARCH_CALLS", 2))
             if policy_counts["kb_search"] > max_calls:
@@ -1200,16 +1188,59 @@ class Pipe:
                     done=False,
                 )
                 return None
-            return await self._clamp_tool_count(
-                tc,
-                args,
-                int(getattr(self.valves, "KB_SEARCH_MAX_COUNT", 6)),
-                "search_knowledge_files",
-                event_emitter,
+            return await self._clamp_kb_count(
+                tc, args, int(getattr(self.valves, "KB_SEARCH_MAX_COUNT", 6)), "search_knowledge_files", event_emitter
             )
+
         return tc
 
-    async def _clamp_tool_count(
+    def _should_kb_discover_first(self, args: dict[str, Any]) -> bool:
+        if not isinstance(args, dict):
+            return False
+        query = str(args.get("query") or args.get("q") or "").strip()
+        try:
+            count = int(args.get("count") or 0)
+        except Exception:
+            count = 0
+        tokens = [t for t in re.split(r"\s+", query) if len(t.strip(".,;:()[]{}\"'")) >= 4]
+        longish_terms = [t for t in tokens if len(t) >= 6 or "-" in t]
+        return (
+            count > int(getattr(self.valves, "KB_QUERY_MAX_COUNT", 6))
+            or len(query) >= int(getattr(self.valves, "KB_BROAD_QUERY_MIN_CHARS", 90))
+            or len(longish_terms) >= int(getattr(self.valves, "KB_BROAD_QUERY_MIN_TERMS", 7))
+        )
+
+    def _kb_discovery_args(self, args: dict[str, Any]) -> dict[str, Any]:
+        query = str((args or {}).get("query") or (args or {}).get("q") or "").strip()
+        return {
+            "query": self._shorten_kb_discovery_query(query),
+            "count": int(getattr(self.valves, "KB_SEARCH_MAX_COUNT", 6)),
+        }
+
+    def _shorten_kb_discovery_query(self, query: str) -> str:
+        """Keep entity-like terms for filename/document discovery; drop glue words."""
+        raw_terms = re.findall(r"[\wА-Яа-яЁё-]{4,}", str(query or ""), flags=re.UNICODE)
+        stop = {
+            "what", "which", "where", "when", "from", "with", "about", "criteria",
+            "критерии", "критерий", "выделения", "выделение", "фланги", "флангов",
+            "рудопроявления", "рудопроявление", "район", "участок", "площадь",
+            "документ", "документы", "файл", "файлы",
+        }
+        kept: list[str] = []
+        for term in raw_terms:
+            norm = term.lower().replace("ё", "е")
+            if norm in stop:
+                continue
+            entity_like = "-" in term or any(ch.isupper() for ch in term) or len(term) >= 8
+            if term not in kept:
+                kept.append(term)
+            if len(kept) >= 8:
+                break
+        if not kept:
+            return str(query or "")[:160]
+        return " ".join(kept)
+
+    async def _clamp_kb_count(
         self,
         tc: dict[str, Any],
         args: dict[str, Any],
@@ -1219,41 +1250,45 @@ class Pipe:
     ) -> dict[str, Any]:
         if not isinstance(args, dict):
             return tc
-        raw_count = args.get("count")
         try:
-            count = int(raw_count)
+            count = int(args.get("count"))
         except Exception:
-            count = None
-        if count is not None and count > max_count:
+            count = 0
+        if count and count > max_count:
             new_args = dict(args)
             new_args["count"] = max_count
-            self._set_tool_call_args(tc, new_args)
             await self._emit(
                 event_emitter,
-                f"⚙️ Clamped {tool_label} count: {count} → {max_count}",
+                f"🧭 KB policy: clamped {tool_label} count {count} → {max_count}",
                 done=False,
             )
+            return self._replace_tool_call_function(tc, self._tool_call_name(tc), new_args)
         return tc
 
-    def _set_tool_call_args(self, tc: dict[str, Any], args: dict[str, Any]) -> None:
-        if not isinstance(tc, dict):
-            return
-        if isinstance(tc.get("function"), dict):
-            tc["function"]["arguments"] = json.dumps(args, ensure_ascii=False)
-        else:
-            tc["arguments"] = args
+    def _replace_tool_call_function(
+        self, tc: dict[str, Any], name: str, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        out = dict(tc or {})
+        fn = dict(out.get("function") or {})
+        fn["name"] = name
+        fn["arguments"] = json.dumps(args or {}, ensure_ascii=False)
+        out["function"] = fn
+        return out
 
-    def _is_kb_tool_name(self, name: str) -> bool:
-        n = str(name or "").lower()
-        return any(
-            x in n
-            for x in [
-                "query_knowledge_files",
-                "search_knowledge_files",
-                "view_knowledge",
-                "view_file",
-            ]
-        )
+    def _has_tool_available(
+        self, name: str, tools_dict: dict[str, Any], extra_params: dict[str, Any]
+    ) -> bool:
+        aliases = extra_params.get("__tool_aliases__") or {}
+        if isinstance(aliases, dict) and name in aliases:
+            return True
+        if name in (tools_dict or {}):
+            return True
+        for key, tool in (tools_dict or {}).items():
+            spec = tool.get("spec") if isinstance(tool, dict) else {}
+            spec_name = str((spec or {}).get("name") or "")
+            if name == key or name == spec_name or name in key or name in spec_name:
+                return True
+        return False
 
     # ------------------------- Scoping -------------------------
 
@@ -1296,11 +1331,9 @@ class Pipe:
             "Decide which EXTRA injected REST helper tool families should be exposed "
             "before the main tool loop. This decision does not select the final answer. "
             "Allowed helper_intents values are: web, gis. "
-            "Use gis only when the latest user request explicitly needs GIS/ArcGIS/geospatial software operations such as opening/searching a GIS project, map, layer, feature table, geometry, spatial query, extent, CRS, coordinates, WMS/WFS, shapefile, or GeoJSON. "
-            "Do NOT use gis merely because the request mentions a geographic place, geological area, mineral deposit, field area, drilling, exploration history, map-like document text, or the Russian words площадь/месторождение/рудопроявление/геология. Those are usually KB/document searches unless the user asks for GIS layers/features/maps. "
+            "Use gis only when the latest user request needs GIS/ArcGIS/geospatial/map/layer/feature/project/extent/CRS operations. "
             "Use web only when the request needs public web, current/latest/news/URL/external facts. "
             "For ordinary knowledge-base/document search, code review, rewriting, summarization, or general reasoning, use an empty list. "
-            "Examples: 'Лекын-Тальбейская площадь история бурения' -> []; 'найди слой Лекын-Тальбей в GIS' -> ['gis']; 'открой ArcGIS проект и покажи слои' -> ['gis']; 'latest license news' -> ['web']. "
             "If the user explicitly restricts to KB/documents only, use an empty list. "
             "If uncertain, prefer an empty list. "
             "Schema: {\"helper_intents\":[...],\"confidence\":0.0,\"reason\":\"short\"}."
@@ -1328,13 +1361,6 @@ class Pipe:
                 raise ValueError("helper_intents must be a list")
             intents = {str(x).lower().strip() for x in raw_intents}
             intents = {x for x in intents if x in {"web", "gis"}}
-            try:
-                confidence = float(data.get("confidence", 0.0))
-            except Exception:
-                confidence = 0.0
-            min_confidence = float(getattr(self.valves, "LLM_INTENT_ROUTER_MIN_CONFIDENCE", 0.70))
-            if intents and confidence < min_confidence:
-                intents = set()
             reason = truncate_text(data.get("reason", ""), 120)
             await self._emit(
                 event_emitter,
