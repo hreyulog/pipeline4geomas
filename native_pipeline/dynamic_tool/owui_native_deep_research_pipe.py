@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.4.0-gis-function-defs-fix
+version: 0.4.1-no-skilled-document-search
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe version. Do not upload the mixin patch by itself.
@@ -14,8 +14,6 @@ What this version does:
 - Falls back to basic GIS REST tools if MCP discovery fails but /list_projects exists.
 - Runs a native OpenAI-style tool loop against an external OpenAI-compatible LLM.
 - Restores citation source collection/events and inline [1] citation context.
-- Uses adaptive search depth: simple lookups can finish fast, deep document research must collect multiple evidence chunks before final synthesis.
-- Adds skilled_document_search: a native tool that internally performs multi-query KB evidence gathering to match the slower single-agent baseline.
 - Improves application-vs-fund comparisons with two-phase KB querying across both application and fund KBs.
 - Removes hardcoded project/entity matching logic.
 - Removes rest_kb_search from native tools; document search now uses OpenWebUI native query_knowledge_files/search_knowledge_files only.
@@ -76,7 +74,7 @@ class Pipe:
                 "Do not stop at project metadata if the user asks for geospatial interpretation.\n"
                 "When you need a tool, use native tool calls only. Never print <tool_call> blocks in the final answer.\n"
                 "REST Web/GIS agent capabilities are exposed as ordinary native tools; KB retrieval must use OpenWebUI native knowledge tools. GIS is exposed as a set of dedicated gis_* tools, not only a generic API request. Decide yourself whether the current request needs KB, Web, GIS, or a combination; do not wait for a separate preflight router. "
-                "For complex document-research tasks, first use skilled_document_search when available. It is a single-agent-style multi-query document search that cross-checks several evidence chunks before synthesis. Do not stop after the first matching document. Prefer skilled_document_search/query_knowledge_files over filename-only search_knowledge_files. If the user asks to compare application/request documents with fund materials, first extract the application/request claims, then separately search fund materials for confirmation/refutation, and only then synthesize a comparison table. If the user says only knowledge bases/documents, do not use web or GIS unless later explicitly requested. "
+                "For complex document-research tasks, use OpenWebUI native knowledge tools directly: query_knowledge_files for semantic evidence chunks and search_knowledge_files for filename discovery. Do not stop after the first matching document; if coverage is weak, issue focused follow-up native KB queries yourself. If the user asks to compare application/request documents with fund materials, first extract the application/request claims, then separately search fund materials for confirmation/refutation, and only then synthesize a comparison table. If the user says only knowledge bases/documents, do not use web or GIS unless later explicitly requested. "
                 "For GIS search, if search by name fails or endpoint is absent, first list projects, then choose the closest project id/name and continue with summary/layers. "
                 "Do not use notes, memory, tasks, automations, calendar, or image tools unless the user explicitly asks for those capabilities; for research prefer knowledge, web, and GIS tools. If citation numbers are provided, cite factual claims inline with [1], [2], using only the provided citation numbers. If evidence is incomplete or a tool is unavailable, say so explicitly. Answer in the user's language."
             ),
@@ -85,12 +83,9 @@ class Pipe:
             # Do not let complex document research stop after the first chunk.
             # Light lookups can still finish early; deep mode requires multiple
             # evidence-gathering calls/iterations, closer to the slower skilled agent.
-            "FORCE_FINAL_AFTER_INFORMATIVE_ROUND": True,
-            "DEEP_SEARCH_POLICY_ENABLED": True,
-            "DEEP_SEARCH_POLICY_MAX_TOKENS": 384,
-            "DEEP_SEARCH_MIN_ITERATIONS": 2,
-            "DEEP_SEARCH_MIN_CONTENT_TOOL_CALLS": 2,
-            "DEEP_SEARCH_MIN_SOURCE_COUNT": 5,
+            # Let the native tool loop continue until the LLM decides it has enough evidence.
+            # This avoids forcing a final answer immediately after the first useful document chunk.
+            "FORCE_FINAL_AFTER_INFORMATIVE_ROUND": False,
             "TOOL_RESULT_MAX_CHARS": 30000,
             "MIN_INFORMATIVE_TOOL_CHARS": 80,
             # v0.0.6-compatible REST agents are now exposed as native tools,
@@ -106,12 +101,6 @@ class Pipe:
             "REST_PREFLIGHT_KB_TOP_K": 5,
             "REST_PREFLIGHT_FACT_QUERY_LIMIT": 4,
             "REST_PREFLIGHT_HYBRID_BM25_WEIGHT": 0.5,
-            "SKILLED_DOCUMENT_SEARCH_ENABLED": True,
-            "SKILLED_DOCUMENT_QUERY_COUNT": 8,
-            "SKILLED_DOCUMENT_TOP_K_PER_QUERY": 7,
-            "SKILLED_DOCUMENT_MAX_EVIDENCE": 28,
-            "SKILLED_DOCUMENT_MIN_DISTINCT_QUERIES": 6,
-            "SKILLED_DOCUMENT_PLANNER_MAX_TOKENS": 768,
             "REST_PREFLIGHT_WEB_ENDPOINT": "/api/v1/retrieval/process/web/search",
             "REST_PREFLIGHT_GIS_LIST_PROJECTS_ENDPOINT": "/list_projects",
             # MCP discovery
@@ -147,7 +136,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.4.0", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.4.1", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -235,9 +224,6 @@ class Pipe:
                     },
                 ]
 
-        research_policy = await self._classify_search_depth(query=query, messages=messages, event_emitter=__event_emitter__)
-        extra_params["__research_policy__"] = research_policy
-
         try:
             result = await self._run_native_tool_loop(messages=loop_messages, tools_dict=tools_dict, extra_params=extra_params, event_emitter=__event_emitter__)
         except Exception as exc:
@@ -281,211 +267,6 @@ class Pipe:
         if isinstance(user, dict):
             return str(user.get("token") or user.get("api_key") or user.get("access_token") or "").strip()
         return ""
-
-    async def _skilled_document_search_native_agent(self, *, query: str, tools_dict: dict[str, Any], extra_params: dict[str, Any], event_emitter=None, max_results: int = 18) -> dict[str, Any]:
-        """Single-agent-style document search using OWUI native knowledge tools only.
-
-        This intentionally does NOT use REST /api/v1/retrieval/query/collection or
-        REST KB collection IDs. It calls the same native tools a regular OWUI agent
-        would use: query_knowledge_files for semantic chunks and search_knowledge_files
-        for file-name discovery.
-        """
-        if not isinstance(tools_dict, dict):
-            tools_dict = {}
-        available = [n for n in ["query_knowledge_files", "search_knowledge_files"] if n in tools_dict]
-        if not available:
-            return {"mode": "skilled_document_search_native", "query": query, "focused_queries": [], "results": [], "warning": "OpenWebUI native knowledge tools query_knowledge_files/search_knowledge_files are not loaded"}
-        focused_queries = await self._skilled_document_queries(query, event_emitter=event_emitter)
-        focused_queries = focused_queries[: int(getattr(self.valves, "SKILLED_DOCUMENT_QUERY_COUNT", 8))]
-        await self._emit(event_emitter, f"🧠 Native Skilled Document Agent planned {len(focused_queries)} focused query/queries", done=False)
-        all_results: list[dict[str, Any]] = []
-        per_query: list[dict[str, Any]] = []
-        top_k = max(3, int(getattr(self.valves, "SKILLED_DOCUMENT_TOP_K_PER_QUERY", 7)))
-        for i, q in enumerate(focused_queries, 1):
-            await self._emit(event_emitter, f"🧠 Native Doc Query {i}/{len(focused_queries)} → {truncate_text(q, 120)}", done=False)
-            q_results: list[dict[str, Any]] = []
-            # Prefer semantic content chunks. File-name search is a secondary discovery signal.
-            for tool_name in ["query_knowledge_files", "search_knowledge_files"]:
-                if tool_name not in tools_dict:
-                    continue
-                try:
-                    raw = await self._call_loaded_tool_for_internal_search(tool_name, {"query": q, "count": top_k}, tools_dict, extra_params)
-                    chunks = self._native_knowledge_result_chunks(raw, tool_name=tool_name, query=q)
-                    q_results.extend(chunks)
-                except Exception as exc:
-                    self._debug("native_skilled_search_tool_failed", {"tool": tool_name, "query": q, "error": f"{type(exc).__name__}: {exc}"})
-            q_results = self._rank_skilled_document_results(query, q_results)[:top_k]
-            all_results.extend(q_results)
-            per_query.append({"query": q, "results_count": len(q_results)})
-            await self._emit(event_emitter, f"🧠 Native Doc Query {i} ← {len(q_results)} evidence chunk(s)", done=False)
-        ranked = self._rank_skilled_document_results(query, all_results)
-        max_ev = max(1, int(max_results or getattr(self.valves, "SKILLED_DOCUMENT_MAX_EVIDENCE", 28)))
-        final = ranked[:max_ev]
-        await self._emit(event_emitter, f"✅ Native Skilled Document Agent finished: {len(final)} evidence chunk(s)", done=False)
-        return {
-            "mode": "skilled_document_search_native",
-            "query": query,
-            "focused_queries": focused_queries,
-            "coverage": per_query,
-            "results": final,
-            "tools_used": available,
-            "note": "Used OpenWebUI native query_knowledge_files/search_knowledge_files only; REST KB search is disabled.",
-        }
-
-    async def _call_loaded_tool_for_internal_search(self, tool_name: str, args: dict[str, Any], tools_dict: dict[str, Any], extra_params: dict[str, Any]) -> Any:
-        tool = tools_dict.get(tool_name) or {}
-        if tool.get("direct"):
-            event_call = (extra_params or {}).get("__event_call__")
-            if not callable(event_call):
-                raise RuntimeError(f"Direct tool {tool_name} requires __event_call__")
-            return await self._maybe_await(event_call({"type": "execute:tool", "data": {"id": str(uuid.uuid4()), "name": tool_name, "params": args, "server": tool.get("server", {})}}))
-        fn = tool.get("callable")
-        if not callable(fn):
-            raise RuntimeError(f"Tool {tool_name} has no callable")
-        try:
-            from open_webui.utils.tools import get_updated_tool_function
-            fn = await self._maybe_await(get_updated_tool_function(function=fn, extra_params=extra_params))
-        except Exception:
-            pass
-        spec = tool.get("spec") or {}
-        props = ((spec.get("parameters") or {}).get("properties") or {}) if isinstance(spec, dict) else {}
-        clean_args = dict(args or {})
-        if props:
-            clean_args = {k: v for k, v in clean_args.items() if k in props}
-        return await self._maybe_await(fn(**clean_args))
-
-    def _native_knowledge_result_chunks(self, raw: Any, *, tool_name: str, query: str) -> list[dict[str, Any]]:
-        parsed = raw
-        if isinstance(parsed, str):
-            try:
-                parsed = json.loads(parsed)
-            except Exception:
-                parsed = raw
-        candidates: list[Any] = []
-        self._walk_source_dicts(parsed, candidates)
-        chunks: list[dict[str, Any]] = []
-        for item in candidates[:80]:
-            src = self._normalize_source(item, tool_name, query) if isinstance(item, dict) else None
-            if not src:
-                continue
-            content = src.get("snippet") or ""
-            if len(str(content).strip()) < 30:
-                continue
-            chunks.append({
-                "content": content,
-                "metadata": {"source": src.get("title") or src.get("tool") or tool_name, "url": src.get("url") or "", "query": query},
-                "source": src.get("title") or tool_name,
-                "tool": tool_name,
-                "query": query,
-            })
-        if not chunks and isinstance(parsed, list):
-            for x in parsed[:20]:
-                if isinstance(x, str) and len(x.strip()) >= 30:
-                    chunks.append({"content": x.strip(), "metadata": {"source": tool_name, "query": query}, "source": tool_name, "tool": tool_name, "query": query})
-        return chunks
-
-    async def _skilled_document_queries(self, query: str, event_emitter=None) -> list[str]:
-        # For the most important use case reported by Vadim — compare the
-        # application/request with fund materials — do not rely only on a generic
-        # LLM planner. Seed a two-phase search plan: first application facts,
-        # then fund-material confirmation/refutation queries.
-        fallback = self._skilled_static_queries(query) or self._rest_fact_queries(query)
-        try:
-            prompt = (
-                "You are a skilled single-agent document-research query planner. Generate focused retrieval queries for a deep search over project/fund documents.\n"
-                "Return STRICT JSON only: {\"queries\": [string, ...]}.\n"
-                "Rules:\n"
-                "- produce 6-9 queries;\n"
-                "- cover different aspects of the user question;\n"
-                "- if the task compares application/request data with fund materials, include separate queries for ЗАЯВКА/Проект ГРР and ФОНДОВЫЕ материалы/отчеты;\n"
-                "- include object names and exact expected facts such as area, boundaries, license, reserves, ore bodies, lithology, technology, years/authors;\n"
-                "- avoid generic one-word queries; keep the user's language.\n\n"
-                f"Strong fallback plan that must be covered or improved:\n{json.dumps(fallback, ensure_ascii=False)}\n\n"
-                f"User request:\n{query}"
-            )
-            response = await self._external_chat_completion(
-                messages=[{"role": "system", "content": "Return valid JSON only."}, {"role": "user", "content": prompt}],
-                tools_param=None,
-                use_tools=False,
-                max_tokens=int(getattr(self.valves, "SKILLED_DOCUMENT_PLANNER_MAX_TOKENS", 768)),
-            )
-            data = self._extract_json_object((self._first_message_from_completion(response).get("content") or "").strip())
-            raw = data.get("queries") if isinstance(data, dict) else []
-            queries = [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, list) else []
-            if queries:
-                combined = self._dedupe_keep_order(fallback + queries)
-                return combined[: int(getattr(self.valves, "SKILLED_DOCUMENT_QUERY_COUNT", 8))]
-        except Exception as exc:
-            self._debug("skilled_document_query_planner_failed", f"{type(exc).__name__}: {exc}")
-        return fallback[: int(getattr(self.valves, "SKILLED_DOCUMENT_QUERY_COUNT", 8))]
-
-    def _skilled_static_queries(self, query: str) -> list[str]:
-        # No domain/object-specific hardcoded search plan.
-        # Query planning must remain generic and LLM-driven.
-        return []
-
-    def _evidence_group_from_query(self, query: str) -> str:
-        low = str(query or "").lower()
-        if "заяв" in low or "проект грр" in low or "лиценз" in low or "гск-2011" in low:
-            return "application/request"
-        if "фонд" in low or "результаты поисков" in low or "морозов" in low or "c1" in low or "c2" in low or "борт" in low:
-            return "fund materials"
-        return "general"
-
-    def _rank_skilled_document_results(self, query: str, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        terms = self._query_entity_terms(query)
-        generic_terms = set(re.findall(r"[a-zа-яё0-9][a-zа-яё0-9\-]{5,}", str(query or "").lower(), flags=re.I))
-        scored: list[tuple[float, int, dict[str, Any]]] = []
-        seen_keys = set()
-        for i, r in enumerate(results or []):
-            text = str(r.get("content") or "")
-            title = str(r.get("source") or "")
-            norm = re.sub(r"\s+", " ", text).strip().lower()
-            if len(norm) < 80:
-                continue
-            key = (title.lower(), norm[:260])
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            hay = (title + " " + text).lower()
-            score = 0.0
-            for t in terms:
-                stem = t[: max(5, min(len(t), 8))]
-                if stem and stem in hay:
-                    score += 5.0
-            for t in generic_terms:
-                if t in hay:
-                    score += 0.6
-            score += min(len(text), 1200) / 1200.0
-            # Prefer evidence chunks with explicit filename/source metadata.
-            if title and not title.startswith("KB:"):
-                score += 1.0
-            group = str(r.get("evidence_group") or "")
-            if group == "application/request":
-                score += 0.8
-            elif group == "fund materials":
-                score += 1.0
-            r2 = dict(r)
-            r2["rank_score"] = round(score, 3)
-            scored.append((score, i, r2))
-        scored.sort(key=lambda x: (-x[0], x[1]))
-
-        # Diversity: avoid returning only the same first document if other sources exist.
-        selected: list[dict[str, Any]] = []
-        per_source: dict[str, int] = {}
-        per_group: dict[str, int] = {}
-        # First pass: keep source diversity and ensure fund/application evidence can both survive.
-        for _, _, r in scored:
-            src = str(r.get("source") or "")
-            group = str(r.get("evidence_group") or "general")
-            if per_source.get(src, 0) >= 6 and len(per_source) > 1:
-                continue
-            if per_group.get(group, 0) >= 12 and len(per_group) > 1:
-                continue
-            per_source[src] = per_source.get(src, 0) + 1
-            per_group[group] = per_group.get(group, 0) + 1
-            selected.append(r)
-        return selected
 
     def _rest_fact_queries(self, query: str) -> list[str]:
         qs = [query]
@@ -765,17 +546,14 @@ class Pipe:
         mcp_tools = await self._load_mcp_tools(event_emitter=event_emitter)
         tools.update(mcp_tools)
 
-        # Expose helper REST Web/GIS tools and native-knowledge skilled search.
-        # Keep a reference to currently loaded OWUI tools so skilled_document_search
-        # can call native query_knowledge_files/search_knowledge_files internally.
-        self._current_loaded_tools = tools
-        self._current_extra_params = extra_params
+        # Expose helper REST Web/GIS tools. KB retrieval remains the OWUI native
+        # query_knowledge_files/search_knowledge_files tools loaded above.
         if getattr(self.valves, "INJECT_REST_AGENT_TOOLS", True):
             rest_tools = self._make_rest_agent_tools()
             for name, tool in rest_tools.items():
                 if name not in tools:
                     tools[name] = tool
-            await self._emit(event_emitter, "🧩 Injected native helper tools: skilled_document_search, rest_web_search + 16 gis_* tools", done=False)
+            await self._emit(event_emitter, "🧩 Injected native helper tools: rest_web_search + 16 gis_* tools", done=False)
 
         # Backward-compatible fallbacks if explicitly needed. Avoid duplicates when
         # the new REST agent tools are already present.
@@ -930,16 +708,6 @@ class Pipe:
             token = self._rest_resolve_token(__user__)
             results = await self._rest_web_agent(query, token, __event_emitter__)
             return {"results": results[: max(1, int(count))], "note": "REST web search via OpenWebUI /api/v1/retrieval/process/web/search"}
-
-        async def skilled_document_search(query: str, count: int = 18, __user__: Optional[dict[str, Any]] = None, __event_emitter__=None):
-            """Single-agent-style deep document search using native OWUI knowledge tools only."""
-            return await self._skilled_document_search_native_agent(
-                query=query,
-                tools_dict=getattr(self, "_current_loaded_tools", {}),
-                extra_params=getattr(self, "_current_extra_params", {}),
-                event_emitter=__event_emitter__,
-                max_results=count,
-            )
 
         def c(method: str, path: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
             return {"method": method, "path": path, "payload": payload or {}}
@@ -1105,7 +873,6 @@ class Pipe:
 
         return {
             "rest_web_search": tool("rest_web_search", "Search public web via OpenWebUI REST web-search endpoint. Use for current/public/external facts or when KB evidence is insufficient.", {"query": string("Web search query."), "count": integer("Maximum returned sources.", 5)}, ["query"], rest_web_search),
-            "skilled_document_search": tool("skilled_document_search", "Single-agent-style deep document search using OpenWebUI native knowledge tools query_knowledge_files and search_knowledge_files. Use first for complex document research, criteria extraction, synthesis, interpretation, or multi-part questions. Internally generates several focused queries and returns diversified evidence; do not rely on the first matching document.", {"query": string("Full research question to investigate in the documents."), "count": integer("Maximum evidence chunks returned.", 18)}, ["query"], skilled_document_search),
             "gis_openapi": tool("gis_openapi", "Inspect GIS REST OpenAPI schema to discover exact endpoint names available on this deployment.", {}, [], gis_openapi),
             "gis_list_projects": tool("gis_list_projects", "List available GIS/ArcGIS projects.", {}, [], gis_list_projects),
             "gis_get_project": tool("gis_get_project", "Get project metadata/details by project_id.", {"project_id": string("GIS project id.")}, ["project_id"], gis_get_project),
@@ -1206,85 +973,12 @@ class Pipe:
 
     # ------------------------- Tool loop -------------------------
 
-    async def _classify_search_depth(self, *, query: str, messages: list[dict[str, Any]], event_emitter=None) -> dict[str, Any]:
-        """Let the LLM decide whether this turn needs deep multi-pass retrieval.
-
-        This avoids returning after the first matching document for synthesis or
-        research questions, while keeping simple greetings/lists/license lookups
-        reasonably fast.
-        """
-        if not getattr(self.valves, "DEEP_SEARCH_POLICY_ENABLED", True):
-            return {"depth": "light", "reason": "disabled"}
-        try:
-            history = self._compact_router_history(messages, max_messages=8, max_chars=5000)
-            prompt = (
-                "Classify retrieval depth for the latest user request in a native tool-loop research assistant.\n"
-                "Return STRICT JSON only: {\"depth\": \"direct|light|deep\", \"reason\": string}.\n"
-                "direct: greeting, tool list, ordinary chat, no retrieval needed.\n"
-                "light: specific lookup, one document/value/license/list is enough.\n"
-                "deep: synthesis/research/comparison/interpretation over documents where the assistant should cross-check several chunks/queries/sources before answering.\n"
-                "Do not classify as deep just because the topic is geology; classify deep when the user asks for criteria, analysis, recommendations, interpretation, or multi-part evidence.\n\n"
-                f"Recent chat history:\n{history}\n\nLatest user request:\n{query}"
-            )
-            response = await self._external_chat_completion(
-                messages=[
-                    {"role": "system", "content": "Return valid JSON only. No markdown."},
-                    {"role": "user", "content": prompt},
-                ],
-                tools_param=None,
-                use_tools=False,
-                max_tokens=int(getattr(self.valves, "DEEP_SEARCH_POLICY_MAX_TOKENS", 384)),
-            )
-            msg = self._first_message_from_completion(response)
-            data = self._extract_json_object((msg.get("content") or "").strip())
-            depth = str(data.get("depth") or "light").strip().lower()
-            if depth not in {"direct", "light", "deep"}:
-                depth = "light"
-            policy = {"depth": depth, "reason": str(data.get("reason") or "")[:300]}
-        except Exception as exc:
-            # Generic fallback only: long multi-part questions are safer in deep mode.
-            q = (query or "").strip()
-            depth = "deep" if len(q) > 120 or q.count("?") >= 1 and len(q) > 80 else "light"
-            policy = {"depth": depth, "reason": f"fallback after {type(exc).__name__}"}
-        await self._emit(event_emitter, f"🧠 Search depth: {policy.get('depth')}" + (f" — {truncate_text(policy.get('reason'), 160)}" if policy.get("reason") else ""), done=False)
-        self._debug("search_depth_policy", policy)
-        return policy
-
-    def _deep_search_enough(self, iteration: int, content_tool_calls: int, extra_params: dict[str, Any], min_iterations: int, min_content_calls: int, min_source_count: int) -> bool:
-        sources = extra_params.get("__tool_sources__") if isinstance(extra_params, dict) else []
-        source_count = len(sources) if isinstance(sources, list) else 0
-        return iteration >= min_iterations and content_tool_calls >= min_content_calls and source_count >= min_source_count
-
-    def _deep_search_continue_instruction(self, iteration: int, content_tool_calls: int, extra_params: dict[str, Any], min_iterations: int, min_content_calls: int, min_source_count: int) -> str:
-        sources = extra_params.get("__tool_sources__") if isinstance(extra_params, dict) else []
-        source_count = len(sources) if isinstance(sources, list) else 0
-        return (
-            "This is a deep document-research task. Do not finalize yet. "
-            f"Progress: iterations={iteration}/{min_iterations}, content_tool_calls={content_tool_calls}/{min_content_calls}, source_candidates={source_count}/{min_source_count}. "
-            "Continue with focused evidence gathering: use query_knowledge_files with different focused queries and search_knowledge_files for filename discovery, cross-check multiple chunks/documents, and prefer content-level evidence over filename search. "
-            "If the same document keeps appearing, try a different focused query for another aspect of the user's question."
-        )
-
     async def _run_native_tool_loop(self, *, messages: list[dict[str, Any]], tools_dict: dict[str, Any], extra_params: dict[str, Any], event_emitter) -> Any:
         current_messages = self._build_agent_messages(messages)
         tools_param = self._build_openai_tools_param(tools_dict)
-        research_policy = extra_params.get("__research_policy__") if isinstance(extra_params, dict) else {}
-        deep_search = isinstance(research_policy, dict) and research_policy.get("depth") == "deep"
-        if deep_search and "skilled_document_search" in tools_dict:
-            current_messages.append({
-                "role": "user",
-                "content": (
-                    "This is a deep document-research task. To match the skilled single-agent baseline, "
-                    "first call `skilled_document_search` with the full user question. After it returns, "
-                    "use additional tools only if coverage is still insufficient. Do not answer before that search."
-                ),
-            })
         executed: dict[str, int] = {}
         useful_content_tool_seen = False
         content_tool_calls = 0
-        min_deep_iterations = int(getattr(self.valves, "DEEP_SEARCH_MIN_ITERATIONS", 2))
-        min_content_calls = int(getattr(self.valves, "DEEP_SEARCH_MIN_CONTENT_TOOL_CALLS", 3))
-        min_source_count = int(getattr(self.valves, "DEEP_SEARCH_MIN_SOURCE_COUNT", 3))
 
         for iteration in range(1, max(1, int(self.valves.MAX_ITERATIONS)) + 1):
             await self._emit(event_emitter, f"🔁 Tool loop iteration {iteration}/{self.valves.MAX_ITERATIONS}", done=False)
@@ -1294,10 +988,6 @@ class Pipe:
             tool_calls = msg.get("tool_calls") or [] if isinstance(msg, Mapping) else []
             if not tool_calls:
                 if content:
-                    if deep_search and not self._deep_search_enough(iteration, content_tool_calls, extra_params, min_deep_iterations, min_content_calls, min_source_count):
-                        current_messages.append({"role": "assistant", "content": content})
-                        current_messages.append({"role": "user", "content": self._deep_search_continue_instruction(iteration, content_tool_calls, extra_params, min_deep_iterations, min_content_calls, min_source_count)})
-                        continue
                     return content
                 return {"kind": "final_request", "messages": current_messages}
 
@@ -1326,9 +1016,6 @@ class Pipe:
                 current_messages.append({"role": "tool", "tool_call_id": result["tool_call_id"], "content": self._compact_tool_result(content_text)})
 
             if useful_content_tool_seen and getattr(self.valves, "FORCE_FINAL_AFTER_INFORMATIVE_ROUND", True):
-                if deep_search and not self._deep_search_enough(iteration, content_tool_calls, extra_params, min_deep_iterations, min_content_calls, min_source_count):
-                    current_messages.append({"role": "user", "content": self._deep_search_continue_instruction(iteration, content_tool_calls, extra_params, min_deep_iterations, min_content_calls, min_source_count)})
-                    continue
                 current_messages.append({"role": "user", "content": "You have collected enough content-level evidence. Stop searching and provide the final answer now with inline citations if citation numbers are provided."})
                 return {"kind": "final_request", "messages": current_messages}
 
@@ -1380,7 +1067,7 @@ class Pipe:
         metadata_only = ["list_knowledge", "search_knowledge_bases", "query_knowledge_bases"]
         if any(x in n for x in metadata_only):
             return False
-        return any(x in n for x in ["skilled_document", "rest_web", "rest_gis", "knowledge_files", "view_knowledge", "view_file", "fetch", "web", "gis", "arcgis", "layer", "project"])
+        return any(x in n for x in ["rest_web", "rest_gis", "knowledge_files", "view_knowledge", "view_file", "fetch", "web", "gis", "arcgis", "layer", "project"])
 
     def _collect_sources(self, tool_name: str, args: dict[str, Any], raw: Any, text: str, extra_params: dict[str, Any]) -> None:
         if not getattr(self.valves, "COLLECT_TOOL_SOURCES", True):
