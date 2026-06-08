@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.3.3-rest-agents-as-native-tools
+version: 0.3.4-source-relevance-cleanup
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe version. Do not upload the mixin patch by itself.
@@ -110,6 +110,9 @@ class Pipe:
             "USE_INLINE_NUMERIC_CITATIONS": True,
             "SOURCE_MAX_ITEMS": 6,
             "SOURCE_MIN_SNIPPET_CHARS": 40,
+            "FILTER_SOURCES_BY_QUERY_ENTITY": True,
+            "SOURCE_ENTITY_MIN_TERM_LEN": 5,
+            "DROP_WEB_SOURCES_WITH_EMPTY_SNIPPET": True,
             "MCP_EMIT_FAILURE_STATUS": False,
             "MCP_SKIP_REST_404_STATUS": True,
         }
@@ -124,7 +127,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.3.3", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.3.4", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -221,7 +224,7 @@ class Pipe:
             return
 
         if isinstance(result, dict) and result.get("kind") == "final_request":
-            prepared_sources = self._prepare_sources(extra_params.get("__tool_sources__") or [])
+            prepared_sources = self._prepare_sources(extra_params.get("__tool_sources__") or [], query=query)
             if prepared_sources:
                 await self._emit(__event_emitter__, f"🔖 Citation sources prepared: {len(prepared_sources)}", done=False)
                 await self._emit_openwebui_citations(__event_emitter__, prepared_sources)
@@ -1128,28 +1131,100 @@ class Pipe:
 
     def _normalize_source(self, item: dict, tool_name: str, query: str) -> Optional[dict[str, str]]:
         meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+
         def first(*keys):
             for k in keys:
-                if item.get(k): return str(item.get(k))
-                if meta.get(k): return str(meta.get(k))
+                if item.get(k):
+                    return str(item.get(k))
+                if meta.get(k):
+                    return str(meta.get(k))
             return ""
+
         title = first("title", "name", "source", "filename", "file_name", "document_name", "document", "collection_name")
         url = first("url", "link", "href", "source_url")
         snippet = first("content", "text", "snippet", "description", "page_content")
         sid = first("id", "file_id", "document_id", "knowledge_id")
+
+        # OWUI web search sometimes returns rows where the content/snippet is a
+        # JSON string like {"link": "...", "title": "Source 2", "snippet": ""}.
+        # If we leave that raw string as the citation document, OpenWebUI shows a
+        # useless citation card containing JSON. Parse it and drop it later if it
+        # has no real snippet.
+        parsed = self._parse_embedded_source_json(snippet)
+        if isinstance(parsed, dict):
+            title = str(parsed.get("title") or title or "").strip()
+            url = str(parsed.get("url") or parsed.get("link") or url or "").strip()
+            snippet = str(parsed.get("snippet") or parsed.get("content") or parsed.get("text") or "").strip()
+
         if not title:
             title = url or sid
         if not title:
             return None
         return {"tool": tool_name, "title": truncate_text(title, 140), "url": url, "snippet": truncate_text(snippet, 300), "query": query}
 
+    def _parse_embedded_source_json(self, value: Any) -> Optional[dict[str, Any]]:
+        text = str(value or "").strip()
+        if not text or not text.startswith("{") or not text.endswith("}"):
+            return None
+        try:
+            parsed = json.loads(text)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+
+    def _source_matches_query_entity(self, src: dict[str, Any], fallback_query: str = "") -> bool:
+        if not getattr(self.valves, "FILTER_SOURCES_BY_QUERY_ENTITY", True):
+            return True
+        query = str(src.get("query") or fallback_query or "")
+        terms = self._query_entity_terms(query)
+        if not terms:
+            return True
+        hay = " ".join(str(src.get(k) or "") for k in ["title", "snippet", "url"]).lower()
+        # Match by prefix to handle Russian case endings: тальбейского / тальбейская.
+        for term in terms:
+            stem = term[: max(5, min(len(term), 8))]
+            if stem and stem in hay:
+                return True
+        return False
+
+    def _query_entity_terms(self, query: str) -> list[str]:
+        q = str(query or "").lower()
+        # Remove generic research terms; keep object names like лекын/тальбей.
+        stop = {
+            "какие", "конкретные", "геологические", "критерии", "литология", "структуры",
+            "геохимические", "аномалии", "использовались", "выделения", "перспективных",
+            "участков", "флангах", "фланги", "месторождения", "месторождение", "проект",
+            "проекту", "найди", "лицензию", "поиск", "интернет", "интернете", "данные",
+            "внутренние", "фондовые", "структура", "оруденение", "геология", "литологические",
+            "структурные", "геохимия", "по", "для", "что", "как", "или", "the", "and",
+        }
+        tokens = re.findall(r"[a-zа-яё0-9][a-zа-яё0-9\-]{4,}", q, flags=re.I)
+        out: list[str] = []
+        for t in tokens:
+            t = t.strip("-_")
+            if not t or t in stop:
+                continue
+            # Split compounds while preserving the compound. Лекын-Тальбейское
+            # should create both лекын and тальбейское.
+            parts = [t]
+            if "-" in t:
+                parts.extend([p for p in t.split("-") if len(p) >= 4])
+            for p in parts:
+                if len(p) >= int(getattr(self.valves, "SOURCE_ENTITY_MIN_TERM_LEN", 5)) and p not in stop and p not in out:
+                    out.append(p)
+        # Avoid over-filtering generic queries. If we only have broad terms, skip.
+        return out[:4]
+
     def _source_snippet_is_useful(self, snippet: Any) -> bool:
         text = re.sub(r"\s+", " ", str(snippet or "")).strip()
         if not text:
             return False
-        if text in {"[]", "{}", "null", "None"}:
+        if text in {"[]", "{}", "null", "None", "null", "none"}:
             return False
         if text.startswith("[") and text.endswith("]") and len(text) <= 10:
+            return False
+        embedded = self._parse_embedded_source_json(text)
+        if embedded is not None and not str(embedded.get("snippet") or embedded.get("content") or embedded.get("text") or "").strip():
             return False
         # A filename alone is not a citation; it is metadata, not evidence.
         if len(text) < int(getattr(self.valves, "SOURCE_MIN_SNIPPET_CHARS", 40)):
@@ -1185,7 +1260,7 @@ class Pipe:
             rank = 4
         return (rank, title)
 
-    def _prepare_sources(self, sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _prepare_sources(self, sources: list[dict[str, Any]], query: str = "") -> list[dict[str, Any]]:
         cleaned: list[dict[str, Any]] = []
         for src in sources or []:
             if not isinstance(src, dict):
@@ -1195,6 +1270,10 @@ class Pipe:
             if not self._source_snippet_is_useful(snippet):
                 continue
             if self._source_is_title_only(src):
+                continue
+            # For object-specific queries, avoid citing unrelated chunks, e.g.
+            # Заявка Марекан.pdf for a Лекын-Тальбейское question.
+            if not self._source_matches_query_entity(src, fallback_query=query):
                 continue
             cleaned.append(src)
 
