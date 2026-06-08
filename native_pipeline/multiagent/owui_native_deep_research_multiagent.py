@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.7.3-kb-agent-self-scope
+version: 0.7.4-kb-scope-prompt-memory
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
@@ -38,7 +38,7 @@ from typing import Any, Optional, ClassVar
 import httpx
 from pydantic import BaseModel, Field
 
-VERSION = "0.7.3-kb-agent-self-scope"
+VERSION = "0.7.4-kb-scope-prompt-memory"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -108,6 +108,7 @@ class Pipe:
             "UI_KB_QUERY_MAX_CHARS": 180,
             "UI_KB_SCOPE_MAX_CHARS": 220,
             "UI_KB_FILE_NAMES_MAX": 3,
+            "KB_SEARCH_MEMORY_NOTE_MAX_CHARS": 1800,
             "UI_SHOW_REST_HELPER_INJECTION": False,
             "UI_SHOW_AGENT_INTERACTIONS": True,
             "UI_AGENT_TASK_MAX_CHARS": 320,
@@ -559,7 +560,7 @@ Core rules:
 4. Never call GIS unless the user explicitly asks for GIS, maps, coordinates, layers, spatial analysis, Data Cube, modeling, or study cards.
 5. Never call web if the user forbids web or asks to use knowledge bases only.
 6. Use web_agent only for public/current/broad external information or when KB evidence is insufficient and web is allowed.
-7. For KB tasks, do not rewrite the task into a rigid workflow and do not solve the KB task yourself. Call kb_agent with the user's original request as the primary task and put only source restrictions in constraints. Let kb_agent perform its own discovery → search_knowledge_files → query_knowledge_files → analysis loop.
+7. For KB tasks, do not rewrite the task into a rigid workflow and do not solve the KB task yourself. Call kb_agent with the user's original request as the primary task and put only source restrictions in constraints. Let kb_agent perform its own discovery → search_knowledge_files → scoped-or-broad query_knowledge_files → analysis loop.
 8. If only one specialist is available because of an explicit scope, call that specialist once first. After it returns, preserve its evidence and citations; only lightly organize the final answer. Do not reinterpret unsupported facts.
 9. Do not mix objects. Treat filenames and source metadata as evidence boundaries.
 10. Specialist tools return structured result packets. After collecting them, stop routing and let the dedicated final synthesis step integrate the packets. Do not attempt to write the user-facing final report inside the routing loop.
@@ -594,7 +595,14 @@ If a GIS tool returns a markdown map link, use it exactly as-is in your response
 2. Knowledge base access — two distinct modes:
    a. LIST/BROWSE files → call **search_knowledge_files** with NO semantic query. Return the file list as-is. Do not run semantic search for this task.
    b. ANSWER A QUESTION about content → use query_knowledge_files() with relevant keywords. Max 10 sources per query. Expand search gradually from broad to specific.
-First, discover knowledge base ID and filenames in it, may be it should be enough to answer. Use broad content query when file discovery is incomplete; after enough relevant files/bases are discovered, use the returned knowledge_id/file_id scope for targeted follow-up query_knowledge_files whenever the tool schema supports it. Do not spend all iterations on discovery.
+First, discover knowledge base ID and filenames in it, may be it should be enough to answer.
+
+## KB Scope Discipline — agent-owned, not automatic
+- search_knowledge_files returns candidate filenames plus knowledge_id/file_id. Treat these IDs as your own working memory for this task.
+- If search_knowledge_files returned relevant files/bases for the current subtopic, your next targeted query_knowledge_files for that same subtopic should include the returned knowledge_id/knowledge_ids or file_id/file_ids whenever the tool schema supports it.
+- Use an unscoped/broad query_knowledge_files only when: (1) file discovery returned nothing useful, (2) you deliberately need global recall, or (3) you are switching to a new subtopic whose relevant KB/file is not yet known.
+- Do not ignore relevant IDs that were just returned by search_knowledge_files. If you choose not to use scope, briefly state why in your internal reasoning/tool query strategy.
+- Do not spend all iterations on discovery: after 1–3 useful search_knowledge_files calls, start query_knowledge_files and then refine.
 3. ONLY if GIS data is explicitly requested for a specific object, Data Cube, modeling, or study cards → use GIS tools / knowledge graph.
 4. search_web → only if knowledge base returned nothing.
 5. sub_agent → only when >5 tool calls are needed.
@@ -1780,6 +1788,9 @@ Final review rules:
                 scope_note = self._remember_kb_file_search_scope(result, extra_params)
                 if scope_note:
                     await self._emit_kb_note(event_emitter, scope_note)
+                memory_note = self._kb_scope_working_memory_text(extra_params, tool)
+                if memory_note:
+                    text = text + "\n\n" + memory_note
             if tool_name not in {"kb_agent", "gis_agent", "web_agent"}:
                 self._collect_sources(tool_name, args, result, text, extra_params)
             if self._show_tool_finish(tool_name):
@@ -2089,6 +2100,42 @@ Final review rules:
             names = file_names[: int(getattr(self.valves, "UI_KB_FILE_NAMES_MAX", 3))]
             file_preview = " | files: " + "; ".join(truncate_text(x, 70) for x in names)
         return f"observed search scope: {len(knowledge_ids)} KB, {len(file_ids)} file/doc{file_preview}"
+
+
+    def _kb_scope_working_memory_text(self, extra_params: dict[str, Any], query_tool: Any = None) -> str:
+        """Append an agent-visible memory note after search_knowledge_files.
+
+        This does not modify tool arguments. It only makes the discovered KB/file
+        scope explicit in the tool result so kb_agent can decide whether to use it
+        in its next query_knowledge_files call.
+        """
+        scope = extra_params.get("__last_kb_file_search_scope__") or {}
+        if not isinstance(scope, dict):
+            return ""
+        knowledge_ids = list(scope.get("knowledge_ids") or [])
+        file_ids = list(scope.get("file_ids") or [])
+        file_names = list(scope.get("file_names") or [])
+        knowledge_names = list(scope.get("knowledge_names") or [])
+        if not knowledge_ids and not file_ids:
+            return ""
+
+        max_chars = int(getattr(self.valves, "KB_SEARCH_MEMORY_NOTE_MAX_CHARS", 1800))
+        lines = [
+            "KB_WORKING_MEMORY_FOR_NEXT_QUERY:",
+            "- This is not an automatic scope injection. It is context for kb_agent's own next decision.",
+            "- If these files/knowledge bases are relevant to the current subtopic, prefer a targeted query_knowledge_files call using the returned scope fields that the tool schema supports.",
+            "- Use an unscoped query only for deliberate broad recall or when this scope is not relevant.",
+        ]
+        if knowledge_ids:
+            lines.append("- candidate knowledge_ids: " + ", ".join(knowledge_ids[:8]))
+        if file_ids:
+            lines.append("- candidate file_ids: " + ", ".join(file_ids[:12]))
+        if knowledge_names:
+            lines.append("- candidate knowledge_names: " + "; ".join(truncate_text(x, 120) for x in knowledge_names[:5]))
+        if file_names:
+            lines.append("- candidate filenames: " + "; ".join(truncate_text(x, 120) for x in file_names[:8]))
+        lines.append("- Example decision: query_knowledge_files(query='...', knowledge_id='<relevant id>', count=10) or query_knowledge_files(query='...', file_id='<relevant id>', count=10), if those parameters are available in the schema.")
+        return truncate_text("\n".join(lines), max_chars)
 
     # ------------------------------------------------------------------
     # Filtering / routing
@@ -2691,12 +2738,23 @@ Final review rules:
             if exposed_name in seen_names:
                 continue
             seen_names.add(exposed_name)
+            description = str(spec.get("description") or name)
+            if "query_knowledge_files" in exposed_name.lower():
+                props = ((params or {}).get("properties") or {}) if isinstance(params, dict) else {}
+                scope_keys = [k for k in self._kb_scope_arg_keys() if k in props]
+                if scope_keys:
+                    description += (
+                        " If search_knowledge_files has returned relevant knowledge/file IDs, "
+                        "you may use these scope parameters for targeted follow-up queries: "
+                        + ", ".join(scope_keys)
+                        + ". Use unscoped only for deliberate broad recall."
+                    )
             out.append(
                 {
                     "type": "function",
                     "function": {
                         "name": exposed_name,
-                        "description": str(spec.get("description") or name),
+                        "description": description,
                         "parameters": params,
                     },
                 }
