@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.3.9-native-kb-search-only
+version: 0.4.0-gis-function-defs-fix
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe version. Do not upload the mixin patch by itself.
@@ -147,7 +147,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.3.9", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.4.0", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -940,6 +940,158 @@ class Pipe:
                 event_emitter=__event_emitter__,
                 max_results=count,
             )
+
+        def c(method: str, path: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+            return {"method": method, "path": path, "payload": payload or {}}
+
+        async def gis_openapi():
+            """Return GIS REST OpenAPI schema if the API server exposes it."""
+            return await self._rest_gis_request_first([
+                c("GET", "/openapi.json"),
+                c("GET", "/api/openapi.json"),
+            ])
+
+        async def gis_list_projects():
+            """List available GIS/ArcGIS projects."""
+            return await self._rest_gis_request_first([
+                c("POST", "/list_projects"),
+                c("GET", "/list_projects"),
+                c("POST", "/projects"),
+                c("GET", "/projects"),
+            ])
+
+        async def gis_get_project(project_id: str):
+            """Get project metadata/details by project_id."""
+            payload = {"project_id": project_id, "id": project_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_project", payload),
+                c("POST", "/project", payload),
+                c("GET", f"/projects/{project_id}"),
+            ])
+
+        async def gis_get_project_summary(project_id: str):
+            """Get project summary: layers count, extent, attachments, service metadata."""
+            payload = {"project_id": project_id, "id": project_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_project_summary", payload),
+                c("POST", "/project_summary", payload),
+                c("GET", f"/projects/{project_id}/summary"),
+            ])
+
+        async def gis_list_layers(project_id: str):
+            """List layers in a GIS project."""
+            payload = {"project_id": project_id, "id": project_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/list_layers", payload),
+                c("POST", "/get_layers", payload),
+                c("POST", "/layers", payload),
+                c("GET", f"/projects/{project_id}/layers"),
+            ])
+
+        async def gis_get_layer(project_id: str, layer_id: str):
+            """Get layer metadata/schema by project_id and layer_id."""
+            payload = {"project_id": project_id, "layer_id": layer_id, "id": layer_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_layer", payload),
+                c("POST", "/layer_info", payload),
+                c("GET", f"/projects/{project_id}/layers/{layer_id}"),
+            ])
+
+        async def gis_query_layer_features(project_id: str, layer_id: str, where: str = "1=1", limit: int = 50, out_fields: str = "*"):
+            """Query features/attributes from a project layer."""
+            payload = {"project_id": project_id, "layer_id": layer_id, "where": where, "limit": limit, "out_fields": out_fields}
+            return await self._rest_gis_request_first([
+                c("POST", "/query_layer_features", payload),
+                c("POST", "/query_layer", payload),
+                c("POST", "/layer_features", payload),
+                c("GET", f"/projects/{project_id}/layers/{layer_id}/query", payload),
+            ])
+
+        async def gis_get_feature(project_id: str, layer_id: str, feature_id: str):
+            """Get one GIS feature by id/object id."""
+            payload = {"project_id": project_id, "layer_id": layer_id, "feature_id": feature_id, "object_id": feature_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_feature", payload),
+                c("POST", "/feature", payload),
+                c("GET", f"/projects/{project_id}/layers/{layer_id}/features/{feature_id}"),
+            ])
+
+        async def gis_get_layer_statistics(project_id: str, layer_id: str, field: Optional[str] = None):
+            """Get statistics/summary for layer attributes."""
+            payload = {"project_id": project_id, "layer_id": layer_id, "field": field}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_layer_statistics", payload),
+                c("POST", "/layer_statistics", payload),
+                c("POST", "/statistics", payload),
+                c("GET", f"/projects/{project_id}/layers/{layer_id}/statistics", payload),
+            ])
+
+        async def gis_list_attachments(project_id: str, layer_id: Optional[str] = None, feature_id: Optional[str] = None):
+            """List GIS project/layer/feature attachments."""
+            payload = {"project_id": project_id, "layer_id": layer_id, "feature_id": feature_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/list_attachments", payload),
+                c("POST", "/attachments", payload),
+                c("GET", f"/projects/{project_id}/attachments", payload),
+            ])
+
+        async def gis_get_attachment(project_id: str, attachment_id: str, layer_id: Optional[str] = None, feature_id: Optional[str] = None):
+            """Get attachment metadata/content reference."""
+            payload = {"project_id": project_id, "attachment_id": attachment_id, "layer_id": layer_id, "feature_id": feature_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_attachment", payload),
+                c("POST", "/attachment", payload),
+                c("GET", f"/attachments/{attachment_id}", payload),
+            ])
+
+        async def gis_search_projects(query: str):
+            """Search projects by name/id/description; fallback to list_projects + generic local token matching."""
+            payload = {"query": query, "q": query}
+            try:
+                return await self._rest_gis_request_first([
+                    c("POST", "/search_projects", payload),
+                    c("POST", "/find_projects", payload),
+                    c("GET", "/projects/search", payload),
+                ])
+            except Exception as exc:
+                projects = await gis_list_projects()
+                return self._filter_gis_projects_locally(projects, query, fallback_error=str(exc))
+
+        async def gis_search_layers(project_id: str, query: str):
+            """Search layers in a project by name/type/fields; fallback to list_layers + generic local token matching."""
+            payload = {"project_id": project_id, "query": query, "q": query}
+            try:
+                return await self._rest_gis_request_first([
+                    c("POST", "/search_layers", payload),
+                    c("POST", "/find_layers", payload),
+                    c("GET", f"/projects/{project_id}/layers/search", payload),
+                ])
+            except Exception as exc:
+                layers = await gis_list_layers(project_id)
+                return self._filter_gis_layers_locally(layers, project_id, query, fallback_error=str(exc))
+
+        async def gis_get_project_extent(project_id: str):
+            """Get project spatial extent / bounding box / CRS."""
+            payload = {"project_id": project_id, "id": project_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_project_extent", payload),
+                c("POST", "/project_extent", payload),
+                c("GET", f"/projects/{project_id}/extent"),
+            ])
+
+        async def gis_get_project_metadata(project_id: str):
+            """Get raw project metadata, service urls, CRS, layers, attachment flags."""
+            payload = {"project_id": project_id, "id": project_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_project_metadata", payload),
+                c("POST", "/project_metadata", payload),
+                c("POST", "/metadata", payload),
+                c("GET", f"/projects/{project_id}/metadata"),
+            ])
+
+        async def gis_api_request(endpoint: str, payload: Optional[dict[str, Any]] = None, method: str = "POST"):
+            """Generic GIS REST endpoint call for endpoints not covered by dedicated tools."""
+            return await self._rest_gis_request(method.upper(), endpoint, json_body=payload or {})
 
         def tool(name: str, desc: str, props: dict[str, Any], required: Optional[list[str]], fn):
             schema = {"type": "object", "properties": props}
