@@ -43,7 +43,7 @@ from typing import Any, Optional, ClassVar
 import httpx
 from pydantic import BaseModel, Field
 
-VERSION = "0.8.1-owui-kb-model-agent"
+VERSION = "0.8.2-owui-kb-model-routing-citations"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -95,6 +95,7 @@ class Pipe:
             "KB_AGENT_CHAT_ENDPOINTS": "/api/chat/completions,/api/v1/chat/completions,/chat/completions",
             "KB_AGENT_TIMEOUT_SECONDS": 300.0,
             "KB_AGENT_REQUIRE_OWUI": True,
+            "OWUI_KB_MODEL_COLLECT_CITATIONS": True,
             "INJECT_REST_AGENT_TOOLS": True,
             "REST_PREFLIGHT_WEB_ENDPOINT": "/api/v1/retrieval/process/web/search",
             "AGENT_HISTORY_ENABLED": True,
@@ -557,10 +558,10 @@ You have exactly three specialist tools:
 
 Core rules:
 1. You are always the router/orchestrator. Never use underlying KB/GIS/Web tools directly; call the appropriate specialist agent.
-2. Enforce the user's source restrictions strictly.
-3. If the user says only knowledge bases / только базами знаний / только БЗ / 只用知识库, call kb_agent only.
+2. Enforce the user's source restrictions per evidence class, but do not drop an explicitly requested specialist. If the user asks for a KB-only comparison and then explicitly asks to also check GIS/web, treat it as staged work: KB comparison first, then GIS/web as separate evidence classes.
+3. If the user says only knowledge bases / только базами знаний / только БЗ / 只用知识库 and does NOT also explicitly request GIS/web in the same task, call kb_agent only.
 4. Never call GIS unless the user explicitly asks for GIS, maps, coordinates, layers, spatial analysis, Data Cube, modeling, or study cards.
-5. Never call web if the user forbids web or asks to use knowledge bases only.
+5. Never call web if the user explicitly forbids web. If the user asks to use KB only for one stage but also asks to check the internet later, web_agent is allowed only for that later web evidence stage.
 6. Use web_agent only for public/current/broad external information or when KB evidence is insufficient and web is allowed.
 7. For KB tasks, do not rewrite the task into a rigid workflow and do not solve the KB task yourself. Call kb_agent with the user's original request as the primary task and put only source restrictions in constraints. kb_agent is an OpenWebUI model agent and owns its own native knowledge workflow.
 8. If only one specialist is available because of an explicit scope, call that specialist once first. After it returns, preserve its evidence and citations; only lightly organize the final answer. Do not reinterpret unsupported facts.
@@ -596,6 +597,7 @@ For comparison tasks, prefer this evidence structure:
 5. Return a comparison matrix with status: confirmed / contradicted / partially confirmed / not verified by KB sources.
 
 Every factual claim must be supported by native OpenWebUI citations or explicitly marked as not verified by KB sources.
+Do not simulate tool calls in plain text. Do not write <tool_call>, <tool_code>, or pretend that search_knowledge_files/query_knowledge_files returned results. If native OpenWebUI KB tools/citations are unavailable, state that the KB evidence was not retrieved instead of inventing filenames, years, coordinates, grades, reserves, or citations.
 Do not mention the outer pipe, packets, routing internals, or implementation details.
 """.strip())
 
@@ -881,7 +883,8 @@ If no reliable source is found, say "No data available for [X]".
             f"Expected output:\n{expected_output or 'Return a source-cited KB/document evidence report.'}\n\n"
             "You are the configured OpenWebUI KB model agent. Use your own native "
             "knowledge/citation capabilities. The outer pipe is not providing KB tool schemas "
-            "and will not run KB search/query/view loops for you."
+            "and will not run KB search/query/view loops for you. Do not simulate tool calls "
+            "in text; if native KB tools/citations are unavailable, say the KB evidence was not retrieved."
         )
         messages = [
             {"role": "system", "content": self._kb_agent_prompt()},
@@ -901,7 +904,12 @@ If no reliable source is found, say "No data available for [X]".
             content = self._extract_openwebui_model_text(raw_response).strip()
             if not content:
                 raise RuntimeError("OpenWebUI KB model returned empty content")
-            self._collect_sources("openwebui_kb_model_agent", {"task": task}, raw_response, content, extra_params)
+            self._collect_openwebui_model_sources(
+                "openwebui_kb_model_agent",
+                {"task": task},
+                raw_response,
+                extra_params,
+            )
             status = "completed"
             result_text = content
             await self._emit(
@@ -2262,10 +2270,11 @@ Final review rules:
             ]
         )
 
-        # Source restriction wins over later exploratory mentions. If the user says
-        # "only KB / only knowledge bases", keep the route KB-only even if the
-        # same message also mentions GIS/web as a later idea.
-        if has_only and has_kb:
+        # Restrict the visible specialist set only for clean, unambiguous single-source
+        # requests. If a message contains both a KB-only phrase and an explicit GIS/web
+        # request, keep all specialists visible so the main agent can run staged work:
+        # KB comparison first, then GIS/web as separate evidence classes.
+        if has_only and has_kb and not has_gis and not has_web:
             return "kb"
         if has_only and has_gis and not has_kb and not has_web:
             return "gis"
@@ -2906,6 +2915,80 @@ Final review rules:
     # ------------------------------------------------------------------
     # Sources/citations
     # ------------------------------------------------------------------
+
+    def _collect_openwebui_model_sources(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        raw: Any,
+        extra_params: dict[str, Any],
+    ) -> None:
+        """Collect only real source/citation objects from an OpenWebUI model response.
+
+        Do not treat the assistant message text itself as a citation source. In
+        chat completion responses, dictionaries under choices/message often have
+        a `content` field containing the model's answer; the generic source walker
+        would otherwise turn that answer into a fake source such as
+        `openwebui_kb_model_agent — <task>`.
+        """
+        if not getattr(self.valves, "COLLECT_TOOL_SOURCES", True):
+            return
+        if not getattr(self.valves, "OWUI_KB_MODEL_COLLECT_CITATIONS", True):
+            return
+        bucket = extra_params.get("__tool_sources__")
+        if not isinstance(bucket, list):
+            return
+        parsed = raw
+        if isinstance(parsed, str):
+            try:
+                parsed = json.loads(parsed)
+            except Exception:
+                return
+        roots: list[Any] = []
+
+        def add_root(value: Any) -> None:
+            if value not in (None, "", [], {}):
+                roots.append(value)
+
+        if isinstance(parsed, dict):
+            for key in (
+                "sources",
+                "citations",
+                "documents",
+                "references",
+                "retrieved_sources",
+                "context",
+            ):
+                add_root(parsed.get(key))
+            choices = parsed.get("choices")
+            if isinstance(choices, list):
+                for choice in choices:
+                    if not isinstance(choice, dict):
+                        continue
+                    msg = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+                    for key in ("sources", "citations", "documents", "references", "context"):
+                        add_root(msg.get(key))
+                        add_root(choice.get(key))
+            messages = parsed.get("messages")
+            if isinstance(messages, list):
+                for msg in messages:
+                    if isinstance(msg, dict):
+                        for key in ("sources", "citations", "documents", "references", "context"):
+                            add_root(msg.get(key))
+        elif isinstance(parsed, list):
+            # Only accept a top-level list if it looks like citations/sources, not
+            # an arbitrary chat transcript.
+            add_root(parsed)
+
+        candidates: list[Any] = []
+        for root in roots:
+            self._walk_source_dicts(root, candidates)
+        query = self._query_from_args(args)
+        for item in candidates[:80]:
+            if isinstance(item, dict):
+                src = self._normalize_source(item, tool_name, query)
+                if src:
+                    bucket.append(src)
 
     def _collect_sources(
         self,
