@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.6.4-agent-history-dialogue
+version: 0.6.5-compact-ui
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
@@ -10,6 +10,7 @@ Design:
 - Main agent always remains the router/orchestrator; explicit scopes only limit which specialist tools it can call.
 - Specialists receive the original user request and maintain per-chat history_dialogue.
 - Four independent dialogue histories are kept: main_agent, kb_agent, gis_agent, web_agent.
+- Compact UI status mode reduces noisy per-tool start/finish messages.
 - Underlying OpenWebUI/native helper tools are retained, but exposed only inside specialists.
 - KB agent uses the user-provided geology analyst prompt.
 - No legacy single-agent prompt block.
@@ -31,7 +32,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 
-VERSION = "0.6.4-agent-history-dialogue"
+VERSION = "0.6.5-compact-ui"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -88,6 +89,13 @@ class Pipe:
             "AGENT_HISTORY_MAX_MESSAGES": 16,
             "AGENT_HISTORY_ITEM_MAX_CHARS": 1800,
             "AGENT_HISTORY_CONTEXT_MAX_CHARS": 10000,
+            "UI_STATUS_MODE": "compact",  # compact | verbose
+            "UI_TOOL_ARGS_MAX_CHARS": 90,
+            "UI_SHOW_UNDERLYING_TOOL_START": False,
+            "UI_SHOW_UNDERLYING_TOOL_FINISH": False,
+            "UI_SHOW_COUNT_REDUCTION_NOTES": False,
+            "UI_SHOW_KB_SCOPE_REMEMBER_NOTES": True,
+            "UI_SHOW_REST_HELPER_INJECTION": False,
         }
 
         def __getattr__(self, name: str) -> Any:
@@ -186,7 +194,7 @@ class Pipe:
 
         await self._emit(
             __event_emitter__,
-            f"🧠 Main agent routing to specialist set: {', '.join(sorted(specialist_tools))}; underlying tools retained: {len(underlying_tools)}; history_dialogue enabled",
+            f"🧠 Main agent → {', '.join(sorted(specialist_tools))} | tools: {len(underlying_tools)} | history: on",
             done=False,
         )
 
@@ -511,7 +519,8 @@ If no reliable source is found, say "No data available for [X]".
         if getattr(self.valves, "INJECT_REST_AGENT_TOOLS", True):
             for name, tool in self._make_rest_agent_tools().items():
                 tools.setdefault(name, tool)
-            await self._emit(event_emitter, "🧩 Injected REST web + GIS helper tools", done=False)
+            if str(getattr(self.valves, "UI_STATUS_MODE", "compact")).lower() == "verbose" or getattr(self.valves, "UI_SHOW_REST_HELPER_INJECTION", False):
+                await self._emit(event_emitter, "🧩 Injected REST web + GIS helper tools", done=False)
 
         return tools
 
@@ -627,7 +636,7 @@ If no reliable source is found, say "No data available for [X]".
         extra_params: dict[str, Any],
     ) -> str:
         event_emitter = extra_params.get("__event_emitter__")
-        await self._emit(event_emitter, f"🤖 Running {agent_name} with {len(tools_dict)} tool(s)", done=False)
+        await self._emit(event_emitter, f"🤖 {agent_name} started ({len(tools_dict)} tools)", done=False)
         original_request = str(extra_params.get("__latest_user_query__") or "").strip()
         user_content = (
             f"Original user request (authoritative):\n{original_request or task}\n\n"
@@ -787,7 +796,7 @@ If no reliable source is found, say "No data available for [X]".
         executed: dict[str, int] = {}
 
         for iteration in range(1, max(1, max_iterations) + 1):
-            await self._emit(event_emitter, f"🔁 {agent_name} iteration {iteration}/{max_iterations}", done=False)
+            await self._emit(event_emitter, f"🔁 {agent_name} {iteration}/{max_iterations}", done=False)
             response = await self._external_chat_completion(
                 messages=current_messages,
                 tools_param=tools_param,
@@ -804,7 +813,7 @@ If no reliable source is found, say "No data available for [X]".
 
             current_messages.append({"role": "assistant", "content": content or None, "tool_calls": tool_calls})
             names = [self._tool_call_name(tc) for tc in tool_calls]
-            await self._emit(event_emitter, f"🧰 {agent_name} tool calls: " + ", ".join(names), done=False)
+            await self._emit(event_emitter, f"🧰 {agent_name}: {self._summarize_tool_names(names)}", done=False)
 
             filtered = []
             for tc in tool_calls:
@@ -813,7 +822,7 @@ If no reliable source is found, say "No data available for [X]".
                 sig = name + ":" + json.dumps(args, ensure_ascii=False, sort_keys=True)[:500]
                 executed[sig] = executed.get(sig, 0) + 1
                 if executed[sig] > 2:
-                    await self._emit(event_emitter, f"⚠️ Skipping repeated tool call: {name}", done=False)
+                    await self._emit(event_emitter, f"⚠️ skipped repeated {name}", done=False)
                     continue
                 filtered.append(tc)
 
@@ -850,9 +859,10 @@ If no reliable source is found, say "No data available for [X]".
 
         args, kb_note = self._prepare_kb_tool_args(tool_name, args, tool, extra_params)
         if kb_note:
-            await self._emit(event_emitter, kb_note, done=False)
+            await self._emit_kb_note(event_emitter, kb_note)
 
-        await self._emit(event_emitter, f"🛠️ Running tool: {tool_name}" + (f" — args: {truncate_text(json.dumps(args, ensure_ascii=False), 300)}" if args else ""), done=False)
+        if self._show_tool_start(tool_name):
+            await self._emit(event_emitter, self._format_tool_start(tool_name, args), done=False)
         try:
             if tool.get("direct"):
                 event_call = extra_params.get("__event_call__")
@@ -886,14 +896,15 @@ If no reliable source is found, say "No data available for [X]".
             if self._is_kb_file_search_tool_name(tool_name, tool):
                 scope_note = self._remember_kb_file_search_scope(result, extra_params)
                 if scope_note:
-                    await self._emit(event_emitter, scope_note, done=False)
+                    await self._emit_kb_note(event_emitter, scope_note)
             if tool_name not in {"kb_agent", "gis_agent", "web_agent"}:
                 self._collect_sources(tool_name, args, result, text, extra_params)
-            await self._emit(event_emitter, f"✅ Tool finished: {tool_name} ({time.time() - started:.1f}s)", done=False)
+            if self._show_tool_finish(tool_name):
+                await self._emit(event_emitter, f"✅ {tool_name} done ({time.time() - started:.1f}s)", done=False)
             return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": text}
         except Exception as exc:
             self._debug("tool_failed", {"tool": tool_name, "error": f"{type(exc).__name__}: {exc}"})
-            await self._emit(event_emitter, f"❌ Tool failed: {tool_name}: {type(exc).__name__}", done=False)
+            await self._emit(event_emitter, f"❌ {tool_name} failed: {type(exc).__name__}", done=False)
             return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": f"Error executing {tool_name}: {type(exc).__name__}"}
 
 
@@ -958,12 +969,12 @@ If no reliable source is found, say "No data available for [X]".
         if self._is_kb_file_search_tool_name(tool_name, tool):
             out, changed = self._limit_kb_count(out, int(getattr(self.valves, "KB_SEARCH_FILES_MAX_COUNT", 5)))
             if changed:
-                notes.append(f"⚖️ Reduced KB file-search count to {getattr(self.valves, 'KB_SEARCH_FILES_MAX_COUNT', 5)}")
+                notes.append(f"reduced file-search count→{getattr(self.valves, 'KB_SEARCH_FILES_MAX_COUNT', 5)}")
 
         if self._is_kb_query_tool_name(tool_name, tool):
             out, changed = self._limit_kb_count(out, int(getattr(self.valves, "KB_QUERY_MAX_COUNT", 5)))
             if changed:
-                notes.append(f"⚖️ Reduced KB query count to {getattr(self.valves, 'KB_QUERY_MAX_COUNT', 5)}")
+                notes.append(f"reduced query count→{getattr(self.valves, 'KB_QUERY_MAX_COUNT', 5)}")
             if getattr(self.valves, "KB_AUTO_SCOPE_QUERY_FROM_FILE_SEARCH", True) and not self._has_kb_scope_args(out):
                 injected = self._inject_last_kb_search_scope(out, tool, extra_params)
                 if injected:
@@ -1028,7 +1039,7 @@ If no reliable source is found, say "No data available for [X]".
                 args["kb_id"] = knowledge_ids[0]
                 injected.append("kb_id=1")
 
-        return "🎯 Scoped query_knowledge_files from previous search_knowledge_files: " + ", ".join(injected) if injected else ""
+        return "scoped query: " + ", ".join(injected) if injected else ""
 
     def _remember_kb_file_search_scope(self, raw: Any, extra_params: dict[str, Any]) -> str:
         parsed = raw
@@ -1089,7 +1100,7 @@ If no reliable source is found, say "No data available for [X]".
             "updated_at": time.time(),
         }
         extra_params["__last_kb_file_search_scope__"] = scope
-        return f"📌 Remembered KB search scope: {len(knowledge_ids)} knowledge_id(s), {len(file_ids)} file/document id(s)"
+        return f"remembered scope: {len(knowledge_ids)} KB, {len(file_ids)} file/doc"
 
     # ------------------------------------------------------------------
     # Filtering / routing
@@ -1624,6 +1635,61 @@ If no reliable source is found, say "No data available for [X]".
             return SimpleNamespace(**user)
         except Exception:
             return user
+
+    # ------------------------------------------------------------------
+    # Compact UI status helpers
+    # ------------------------------------------------------------------
+
+    def _ui_verbose(self) -> bool:
+        return str(getattr(self.valves, "UI_STATUS_MODE", "compact")).lower() == "verbose"
+
+    def _is_specialist_tool_call_name(self, name: str) -> bool:
+        return str(name or "") in {"kb_agent", "gis_agent", "web_agent"}
+
+    def _show_tool_start(self, tool_name: str) -> bool:
+        return self._ui_verbose() or self._is_specialist_tool_call_name(tool_name) or bool(getattr(self.valves, "UI_SHOW_UNDERLYING_TOOL_START", False))
+
+    def _show_tool_finish(self, tool_name: str) -> bool:
+        return self._ui_verbose() or self._is_specialist_tool_call_name(tool_name) or bool(getattr(self.valves, "UI_SHOW_UNDERLYING_TOOL_FINISH", False))
+
+    def _summarize_tool_names(self, names: list[str]) -> str:
+        counts: dict[str, int] = {}
+        order: list[str] = []
+        for name in names or []:
+            key = str(name or "tool")
+            if key not in counts:
+                order.append(key)
+                counts[key] = 0
+            counts[key] += 1
+        parts = [f"{n}×{counts[n]}" if counts[n] > 1 else n for n in order]
+        return ", ".join(parts)
+
+    def _format_tool_start(self, tool_name: str, args: dict[str, Any]) -> str:
+        if not args:
+            return f"🛠️ {tool_name}"
+        arg_text = truncate_text(json.dumps(args, ensure_ascii=False), int(getattr(self.valves, "UI_TOOL_ARGS_MAX_CHARS", 90)))
+        return f"🛠️ {tool_name} {arg_text}"
+
+    async def _emit_kb_note(self, emitter, note: str) -> None:
+        text = str(note or "")
+        if not text:
+            return
+        chunks = [x.strip() for x in text.split("|") if x.strip()]
+        visible: list[str] = []
+        for chunk in chunks:
+            lower = chunk.lower()
+            if lower.startswith("reduced"):
+                if self._ui_verbose() or getattr(self.valves, "UI_SHOW_COUNT_REDUCTION_NOTES", False):
+                    visible.append("⚖️ " + chunk)
+            elif lower.startswith("remembered scope"):
+                if self._ui_verbose() or getattr(self.valves, "UI_SHOW_KB_SCOPE_REMEMBER_NOTES", True):
+                    visible.append("📌 " + chunk)
+            elif lower.startswith("scoped query"):
+                visible.append("🎯 " + chunk)
+            else:
+                visible.append(chunk)
+        if visible:
+            await self._emit(emitter, " · ".join(visible), done=False)
 
     async def _emit(self, emitter, description: str, done: bool = False):
         if not getattr(self.valves, "ENABLE_UI_STATUS_EVENTS", True) or not emitter:
