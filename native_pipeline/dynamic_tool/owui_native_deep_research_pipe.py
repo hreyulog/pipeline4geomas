@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.3.5-gis-16-tools
+version: 0.3.6-deeper-search-gis-fallback
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe version. Do not upload the mixin patch by itself.
@@ -14,7 +14,8 @@ What this version does:
 - Falls back to basic GIS REST tools if MCP discovery fails but /list_projects exists.
 - Runs a native OpenAI-style tool loop against an external OpenAI-compatible LLM.
 - Restores citation source collection/events and inline [1] citation context.
-- Stops earlier after useful content-level evidence to avoid repeated KB loops.
+- Uses adaptive search depth: simple lookups can finish fast, deep document research must collect multiple evidence chunks before final synthesis.
+- GIS search falls back to list_projects + local filtering when /search_projects endpoints are absent.
 - Uses Linux-friendly GIS defaults such as 172.17.0.1:10002.
 """
 
@@ -72,11 +73,21 @@ class Pipe:
                 "Do not stop at project metadata if the user asks for geospatial interpretation.\n"
                 "When you need a tool, use native tool calls only. Never print <tool_call> blocks in the final answer.\n"
                 "REST KB/Web/GIS agent capabilities are exposed as ordinary native tools. GIS is exposed as a set of dedicated gis_* tools, not only a generic API request. Decide yourself whether the current request needs KB, Web, GIS, or a combination; do not wait for a separate preflight router. "
+                "For complex document-research tasks, do not stop after the first matching document. Cross-check several evidence chunks, use focused follow-up queries, and prefer query_knowledge_files/rest_kb_search for content over search_knowledge_files filename matches. "
+                "For GIS search, if search by name fails or endpoint is absent, first list projects, then choose the closest project id/name and continue with summary/layers. "
                 "Do not use notes, memory, tasks, automations, calendar, or image tools unless the user explicitly asks for those capabilities; for research prefer knowledge, web, and GIS tools. If citation numbers are provided, cite factual claims inline with [1], [2], using only the provided citation numbers. If evidence is incomplete or a tool is unavailable, say so explicitly. Answer in the user's language."
             ),
             # Tool loop guardrails
             "MAX_SAME_TOOL_SIGNATURE_CALLS": 1,
+            # Do not let complex document research stop after the first chunk.
+            # Light lookups can still finish early; deep mode requires multiple
+            # evidence-gathering calls/iterations, closer to the slower skilled agent.
             "FORCE_FINAL_AFTER_INFORMATIVE_ROUND": True,
+            "DEEP_SEARCH_POLICY_ENABLED": True,
+            "DEEP_SEARCH_POLICY_MAX_TOKENS": 384,
+            "DEEP_SEARCH_MIN_ITERATIONS": 2,
+            "DEEP_SEARCH_MIN_CONTENT_TOOL_CALLS": 3,
+            "DEEP_SEARCH_MIN_SOURCE_COUNT": 3,
             "TOOL_RESULT_MAX_CHARS": 14000,
             "MIN_INFORMATIVE_TOOL_CHARS": 80,
             # v0.0.6-compatible REST agents are now exposed as native tools,
@@ -127,7 +138,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.3.5", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.3.6", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -214,6 +225,9 @@ class Pipe:
                         ),
                     },
                 ]
+
+        research_policy = await self._classify_search_depth(query=query, messages=messages, event_emitter=__event_emitter__)
+        extra_params["__research_policy__"] = research_policy
 
         try:
             result = await self._run_native_tool_loop(messages=loop_messages, tools_dict=tools_dict, extra_params=extra_params, event_emitter=__event_emitter__)
@@ -575,6 +589,30 @@ class Pipe:
                 if isinstance(item, dict):
                     add(item.get("content") or item.get("text") or item.get("document"), item.get("metadata"), item.get("score"))
         return chunks
+
+    def _filter_gis_projects_locally(self, data: Any, query: str, fallback_error: str = "") -> dict[str, Any]:
+        """Fallback for deployments that expose /list_projects but not /search_projects."""
+        projects = []
+        if isinstance(data, dict):
+            for key in ("projects", "items", "results", "data"):
+                if isinstance(data.get(key), list):
+                    projects = data.get(key)
+                    break
+        elif isinstance(data, list):
+            projects = data
+        terms = [t for t in re.findall(r"[\wА-Яа-яЁё-]{3,}", (query or "").lower())]
+        matched = []
+        for pr in projects or []:
+            blob = json.dumps(pr, ensure_ascii=False).lower() if isinstance(pr, (dict, list)) else str(pr).lower()
+            if not terms or any(t in blob for t in terms):
+                matched.append(pr)
+        return {
+            "query": query,
+            "matched_projects": matched,
+            "all_projects_count": len(projects or []),
+            "note": "Server-side GIS search endpoints were unavailable; used /list_projects and local filtering.",
+            "fallback_error": truncate_text(fallback_error, 500),
+        }
 
     async def _rest_gis_request_first(self, candidates: list[dict[str, Any]]) -> Any:
         """Try several REST endpoint shapes for the same GIS operation.
@@ -975,13 +1013,23 @@ class Pipe:
             ])
 
         async def gis_search_projects(query: str):
-            """Search projects by name/id/description."""
+            """Search projects by name/id/description.
+
+            Many current deployments expose only /list_projects, not
+            /search_projects. Try server-side search first, then gracefully
+            fallback to list_projects and filter locally so the model can still
+            discover project ids instead of stopping on 404.
+            """
             payload = {"query": query, "q": query}
-            return await self._rest_gis_request_first([
-                c("POST", "/search_projects", payload),
-                c("POST", "/find_projects", payload),
-                c("GET", "/projects/search", payload),
-            ])
+            try:
+                return await self._rest_gis_request_first([
+                    c("POST", "/search_projects", payload),
+                    c("POST", "/find_projects", payload),
+                    c("GET", "/projects/search", payload),
+                ])
+            except Exception as exc:
+                data = await gis_list_projects()
+                return self._filter_gis_projects_locally(data, query, fallback_error=str(exc))
 
         async def gis_search_layers(project_id: str, query: str):
             """Search layers in a project by name/type/fields."""
@@ -1026,7 +1074,7 @@ class Pipe:
         obj = lambda desc: {"type": "object", "description": desc, "default": {}}
 
         return {
-            "rest_kb_search": tool("rest_kb_search", "Search internal/fund/project knowledge collections via OWUI REST retrieval. Use for KB, фондовые данные, internal documents, reports, project documentation, geological criteria from documents.", {"query": string("Specific search query for the knowledge base."), "count": integer("Maximum returned chunks.", 8)}, ["query"], rest_kb_search),
+            "rest_kb_search": tool("rest_kb_search", "Search internal/fund/project knowledge collections via OWUI REST retrieval. Use for KB, фондовые данные, internal documents, reports, project documentation, geological criteria from documents. For deep research, call it with several focused queries or use it together with query_knowledge_files; do not rely on the first result only.", {"query": string("Specific search query for the knowledge base."), "count": integer("Maximum returned chunks.", 8)}, ["query"], rest_kb_search),
             "rest_web_search": tool("rest_web_search", "Search public web via OpenWebUI REST web-search endpoint. Use for current/public/external facts or when KB evidence is insufficient.", {"query": string("Web search query."), "count": integer("Maximum returned sources.", 5)}, ["query"], rest_web_search),
             "gis_openapi": tool("gis_openapi", "Inspect GIS REST OpenAPI schema to discover exact endpoint names available on this deployment.", {}, [], gis_openapi),
             "gis_list_projects": tool("gis_list_projects", "List available GIS/ArcGIS projects.", {}, [], gis_list_projects),
@@ -1128,11 +1176,76 @@ class Pipe:
 
     # ------------------------- Tool loop -------------------------
 
+    async def _classify_search_depth(self, *, query: str, messages: list[dict[str, Any]], event_emitter=None) -> dict[str, Any]:
+        """Let the LLM decide whether this turn needs deep multi-pass retrieval.
+
+        This avoids returning after the first matching document for synthesis or
+        research questions, while keeping simple greetings/lists/license lookups
+        reasonably fast.
+        """
+        if not getattr(self.valves, "DEEP_SEARCH_POLICY_ENABLED", True):
+            return {"depth": "light", "reason": "disabled"}
+        try:
+            history = self._compact_router_history(messages, max_messages=8, max_chars=5000)
+            prompt = (
+                "Classify retrieval depth for the latest user request in a native tool-loop research assistant.\n"
+                "Return STRICT JSON only: {\"depth\": \"direct|light|deep\", \"reason\": string}.\n"
+                "direct: greeting, tool list, ordinary chat, no retrieval needed.\n"
+                "light: specific lookup, one document/value/license/list is enough.\n"
+                "deep: synthesis/research/comparison/interpretation over documents where the assistant should cross-check several chunks/queries/sources before answering.\n"
+                "Do not classify as deep just because the topic is geology; classify deep when the user asks for criteria, analysis, recommendations, interpretation, or multi-part evidence.\n\n"
+                f"Recent chat history:\n{history}\n\nLatest user request:\n{query}"
+            )
+            response = await self._external_chat_completion(
+                messages=[
+                    {"role": "system", "content": "Return valid JSON only. No markdown."},
+                    {"role": "user", "content": prompt},
+                ],
+                tools_param=None,
+                use_tools=False,
+                max_tokens=int(getattr(self.valves, "DEEP_SEARCH_POLICY_MAX_TOKENS", 384)),
+            )
+            msg = self._first_message_from_completion(response)
+            data = self._extract_json_object((msg.get("content") or "").strip())
+            depth = str(data.get("depth") or "light").strip().lower()
+            if depth not in {"direct", "light", "deep"}:
+                depth = "light"
+            policy = {"depth": depth, "reason": str(data.get("reason") or "")[:300]}
+        except Exception as exc:
+            # Generic fallback only: long multi-part questions are safer in deep mode.
+            q = (query or "").strip()
+            depth = "deep" if len(q) > 120 or q.count("?") >= 1 and len(q) > 80 else "light"
+            policy = {"depth": depth, "reason": f"fallback after {type(exc).__name__}"}
+        await self._emit(event_emitter, f"🧠 Search depth: {policy.get('depth')}" + (f" — {truncate_text(policy.get('reason'), 160)}" if policy.get("reason") else ""), done=False)
+        self._debug("search_depth_policy", policy)
+        return policy
+
+    def _deep_search_enough(self, iteration: int, content_tool_calls: int, extra_params: dict[str, Any], min_iterations: int, min_content_calls: int, min_source_count: int) -> bool:
+        sources = extra_params.get("__tool_sources__") if isinstance(extra_params, dict) else []
+        source_count = len(sources) if isinstance(sources, list) else 0
+        return iteration >= min_iterations and content_tool_calls >= min_content_calls and source_count >= min_source_count
+
+    def _deep_search_continue_instruction(self, iteration: int, content_tool_calls: int, extra_params: dict[str, Any], min_iterations: int, min_content_calls: int, min_source_count: int) -> str:
+        sources = extra_params.get("__tool_sources__") if isinstance(extra_params, dict) else []
+        source_count = len(sources) if isinstance(sources, list) else 0
+        return (
+            "This is a deep document-research task. Do not finalize yet. "
+            f"Progress: iterations={iteration}/{min_iterations}, content_tool_calls={content_tool_calls}/{min_content_calls}, source_candidates={source_count}/{min_source_count}. "
+            "Continue with focused evidence gathering: use query_knowledge_files or rest_kb_search with different focused queries, cross-check multiple chunks/documents, and prefer content-level evidence over filename search. "
+            "If the same document keeps appearing, try a different focused query for another aspect of the user's question."
+        )
+
     async def _run_native_tool_loop(self, *, messages: list[dict[str, Any]], tools_dict: dict[str, Any], extra_params: dict[str, Any], event_emitter) -> Any:
         current_messages = self._build_agent_messages(messages)
         tools_param = self._build_openai_tools_param(tools_dict)
         executed: dict[str, int] = {}
         useful_content_tool_seen = False
+        content_tool_calls = 0
+        research_policy = extra_params.get("__research_policy__") if isinstance(extra_params, dict) else {}
+        deep_search = isinstance(research_policy, dict) and research_policy.get("depth") == "deep"
+        min_deep_iterations = int(getattr(self.valves, "DEEP_SEARCH_MIN_ITERATIONS", 2))
+        min_content_calls = int(getattr(self.valves, "DEEP_SEARCH_MIN_CONTENT_TOOL_CALLS", 3))
+        min_source_count = int(getattr(self.valves, "DEEP_SEARCH_MIN_SOURCE_COUNT", 3))
 
         for iteration in range(1, max(1, int(self.valves.MAX_ITERATIONS)) + 1):
             await self._emit(event_emitter, f"🔁 Tool loop iteration {iteration}/{self.valves.MAX_ITERATIONS}", done=False)
@@ -1142,6 +1255,10 @@ class Pipe:
             tool_calls = msg.get("tool_calls") or [] if isinstance(msg, Mapping) else []
             if not tool_calls:
                 if content:
+                    if deep_search and not self._deep_search_enough(iteration, content_tool_calls, extra_params, min_deep_iterations, min_content_calls, min_source_count):
+                        current_messages.append({"role": "assistant", "content": content})
+                        current_messages.append({"role": "user", "content": self._deep_search_continue_instruction(iteration, content_tool_calls, extra_params, min_deep_iterations, min_content_calls, min_source_count)})
+                        continue
                     return content
                 return {"kind": "final_request", "messages": current_messages}
 
@@ -1166,10 +1283,14 @@ class Pipe:
                 content_text = result.get("content", "")
                 if self._is_content_evidence_tool(tool_name) and len(str(content_text)) >= getattr(self.valves, "MIN_INFORMATIVE_TOOL_CHARS", 80):
                     useful_content_tool_seen = True
+                    content_tool_calls += 1
                 current_messages.append({"role": "tool", "tool_call_id": result["tool_call_id"], "content": self._compact_tool_result(content_text)})
 
             if useful_content_tool_seen and getattr(self.valves, "FORCE_FINAL_AFTER_INFORMATIVE_ROUND", True):
-                current_messages.append({"role": "user", "content": "You have collected content-level evidence. Stop searching and provide the final answer now with inline citations if citation numbers are provided."})
+                if deep_search and not self._deep_search_enough(iteration, content_tool_calls, extra_params, min_deep_iterations, min_content_calls, min_source_count):
+                    current_messages.append({"role": "user", "content": self._deep_search_continue_instruction(iteration, content_tool_calls, extra_params, min_deep_iterations, min_content_calls, min_source_count)})
+                    continue
+                current_messages.append({"role": "user", "content": "You have collected enough content-level evidence. Stop searching and provide the final answer now with inline citations if citation numbers are provided."})
                 return {"kind": "final_request", "messages": current_messages}
 
         current_messages.append({"role": "user", "content": "Maximum tool iterations reached. Provide the best final answer from the tool results so far."})
