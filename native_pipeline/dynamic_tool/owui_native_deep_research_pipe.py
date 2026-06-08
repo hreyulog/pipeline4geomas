@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.4.4-lazy-web-gis-helper-injection
+version: 0.4.4-kb-discovery-gate
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe.
@@ -10,11 +10,10 @@ Design:
 - KB search is ONLY OpenWebUI native knowledge tools: query_knowledge_files / search_knowledge_files / view_knowledge_file / view_file.
 - No rest_kb_search.
 - No skilled_document_search wrapper.
-- Lazily injects REST web helper and 16 explicit GIS REST helper tools only when query intent needs them.
+- Adds REST web helper and 16 explicit GIS REST helper tools.
 - Fixes GIS-only follow-ups by restricting the available tool set when the user explicitly asks for GIS only.
 - Fixes citation events for direct string final answers.
 - Fixes gis_search_layers fallback by adding _filter_gis_layers_locally.
-- Adds query-intent lazy injection for fallback REST web/GIS helper tools.
 """
 
 from __future__ import annotations
@@ -71,8 +70,10 @@ class Pipe:
                 "You are OWUI Native Deep Research, a tool-using research assistant inside Open WebUI.\n\n"
                 "Use native tool calls only. Never print <tool_call> blocks in the final answer.\n"
                 "Before calling tools, decide the minimal tool family needed for the latest user request; do not use tools when the answer does not need external evidence.\n"
-                "For knowledge-base/document questions, use OpenWebUI native knowledge tools directly: "
-                "query_knowledge_files for semantic evidence chunks and search_knowledge_files for filename discovery. "
+                "For knowledge-base/document questions, use OpenWebUI native knowledge tools directly. "
+                "First discover the relevant knowledge base or file set before semantic querying: prefer list/search knowledge-base tools if available, then search_knowledge_files for filename discovery. "
+                "Avoid unscoped query_knowledge_files because it may search every database and be slow; when query_knowledge_files supports knowledge_id, collection_id, database_id, file_id or similar scope parameters, pass the narrowed scope. "
+                "Use small counts such as 3-5 for the first scoped semantic query, and only increase count after coverage is clearly weak. "
                 "Do not use REST KB endpoints; no rest_kb_search exists. Do not stop after the first matching document if the user asks for a detailed comparison or research report; issue focused follow-up native KB queries yourself when coverage is weak.\n"
                 "For web/public/current facts, use web tools or rest_web_search if web tools are not otherwise visible.\n"
                 "For GIS/ArcGIS tasks, use gis_* tools. If search by name fails, list projects and choose the closest project id/name from returned projects, then inspect summaries/layers/features. Do not stop at project metadata when the user asks for geospatial interpretation.\n"
@@ -81,11 +82,13 @@ class Pipe:
                 "If citation numbers are provided, cite factual claims inline with [1], [2], using only provided numbers. Do not write a Sources/References section. Answer in the user's language."
             ),
             "MAX_SAME_TOOL_SIGNATURE_CALLS": 2,
+            "KB_FIRST_DISCOVERY": True,
+            "KB_UNSCOPED_QUERY_MAX_COUNT": 5,
+            "KB_MAX_DISCOVERY_GATES": 2,
             "FORCE_FINAL_AFTER_INFORMATIVE_ROUND": False,
             "TOOL_RESULT_MAX_CHARS": 30000,
             "MIN_INFORMATIVE_TOOL_CHARS": 80,
             "INJECT_REST_AGENT_TOOLS": True,
-            "LAZY_INJECT_REST_HELPERS": True,
             "REST_PREFLIGHT_WEB_ENDPOINT": "/api/v1/retrieval/process/web/search",
             "ENABLE_MCP_TOOL_DISCOVERY": False,
             "MCP_SERVER_URLS": "http://gis-mcp-server:8000,http://172.17.0.1:10002,http://127.0.0.1:10002",
@@ -183,10 +186,11 @@ class Pipe:
                 )
             ),
             "__tool_sources__": [],
+            "__kb_discovery_seen__": False,
+            "__kb_query_gate_count__": 0,
         }
 
         tools_dict = await self._load_tools(
-            query=query,
             request=__request__,
             user=__user__,
             model=__model__,
@@ -291,7 +295,6 @@ class Pipe:
     async def _load_tools(
         self,
         *,
-        query: str = "",
         request: Any,
         user: Optional[dict[str, Any]],
         model: Optional[dict[str, Any]],
@@ -356,61 +359,33 @@ class Pipe:
             mcp_tools = await self._load_mcp_tools(event_emitter=event_emitter)
             tools.update(mcp_tools)
 
-        helper_intent = self._infer_helper_tool_intent(query)
-        lazy_helpers = bool(getattr(self.valves, "LAZY_INJECT_REST_HELPERS", True))
-        inject_web_helper = (not lazy_helpers) or ("web" in helper_intent)
-        inject_gis_helpers = (not lazy_helpers) or ("gis" in helper_intent)
-        if lazy_helpers:
+        if getattr(self.valves, "INJECT_REST_AGENT_TOOLS", True):
+            rest_tools = self._make_rest_agent_tools()
+            for name, tool in rest_tools.items():
+                if name not in tools:
+                    tools[name] = tool
             await self._emit(
                 event_emitter,
-                "🧭 Helper tool intent: "
-                + (", ".join(sorted(helper_intent)) if helper_intent else "none"),
+                "🧩 Injected native helper tools: rest_web_search + 16 gis_* tools",
                 done=False,
             )
 
-        if getattr(self.valves, "INJECT_REST_AGENT_TOOLS", True):
-            rest_tools = self._make_rest_agent_tools()
-            selected_rest_tools: dict[str, Any] = {}
-            if inject_web_helper and "rest_web_search" in rest_tools:
-                selected_rest_tools["rest_web_search"] = rest_tools["rest_web_search"]
-            if inject_gis_helpers:
-                selected_rest_tools.update(
-                    {k: v for k, v in rest_tools.items() if k.startswith("gis_")}
-                )
-            for name, tool in selected_rest_tools.items():
-                if name not in tools:
-                    tools[name] = tool
-            if selected_rest_tools:
-                await self._emit(
-                    event_emitter,
-                    "🧩 Injected helper tools: "
-                    + ", ".join(sorted(selected_rest_tools.keys())[:8])
-                    + ("…" if len(selected_rest_tools) > 8 else ""),
-                    done=False,
-                )
-
-        if (
-            inject_web_helper
-            and getattr(self.valves, "INJECT_FALLBACK_WEB_TOOL", True)
-            and not any(
-                n in tools
-                for n in [
-                    "search_web",
-                    "web_search",
-                    "fallback_web_search",
-                    "rest_web_search",
-                ]
-            )
+        if getattr(self.valves, "INJECT_FALLBACK_WEB_TOOL", True) and not any(
+            n in tools
+            for n in [
+                "search_web",
+                "web_search",
+                "fallback_web_search",
+                "rest_web_search",
+            ]
         ):
             tools["fallback_web_search"] = self._make_fallback_web_tool()
             await self._emit(
                 event_emitter, "🌐 Injected fallback_web_search", done=False
             )
 
-        if (
-            inject_gis_helpers
-            and getattr(self.valves, "INJECT_FALLBACK_GIS_REST_TOOLS", True)
-            and not any(self._is_gis_tool_name(n) for n in tools)
+        if getattr(self.valves, "INJECT_FALLBACK_GIS_REST_TOOLS", True) and not any(
+            self._is_gis_tool_name(n) for n in tools
         ):
             tools.update(self._make_fallback_gis_rest_tools())
             await self._emit(
@@ -925,9 +900,11 @@ class Pipe:
                     tc, tools_dict, extra_params, event_emitter
                 )
                 text = result.get("content", "")
-                if self._is_content_evidence_tool(result.get("tool_name", "")) and len(
-                    str(text)
-                ) >= getattr(self.valves, "MIN_INFORMATIVE_TOOL_CHARS", 80):
+                if (
+                    not result.get("guarded")
+                    and self._is_content_evidence_tool(result.get("tool_name", ""))
+                    and len(str(text)) >= getattr(self.valves, "MIN_INFORMATIVE_TOOL_CHARS", 80)
+                ):
                     useful_content_tool_seen = True
                 current_messages.append(
                     {
@@ -954,6 +931,132 @@ class Pipe:
         )
         return {"kind": "final_request", "messages": current_messages}
 
+    def _is_kb_query_tool_name(self, name: str) -> bool:
+        return "query_knowledge_files" in str(name or "").lower()
+
+    def _is_kb_discovery_tool_name(self, name: str) -> bool:
+        n = str(name or "").lower()
+        if self._is_kb_query_tool_name(n):
+            return False
+        return any(
+            x in n
+            for x in [
+                "search_knowledge_bases",
+                "list_knowledge_bases",
+                "list_knowledge",
+                "search_knowledge",
+                "search_knowledge_files",
+            ]
+        )
+
+    def _available_kb_discovery_tool_names(self, tools_dict: dict[str, Any]) -> list[str]:
+        names: list[str] = []
+        for key, tool in (tools_dict or {}).items():
+            candidates = [str(key)]
+            spec = tool.get("spec") if isinstance(tool, dict) else None
+            if isinstance(spec, dict) and spec.get("name"):
+                candidates.insert(0, str(spec.get("name")))
+            for name in candidates:
+                if self._is_kb_discovery_tool_name(name) and name not in names:
+                    names.append(name)
+        preferred = [
+            "list_knowledge_bases",
+            "search_knowledge_bases",
+            "search_knowledge_files",
+        ]
+        names.sort(
+            key=lambda x: preferred.index(x)
+            if x in preferred
+            else len(preferred)
+        )
+        return names
+
+    def _kb_scope_arg_keys(self) -> tuple[str, ...]:
+        return (
+            "knowledge_id",
+            "knowledge_ids",
+            "knowledge_base_id",
+            "knowledge_base_ids",
+            "collection_id",
+            "collection_ids",
+            "collection_name",
+            "collection_names",
+            "database_id",
+            "database_ids",
+            "db_id",
+            "db_ids",
+            "kb_id",
+            "kb_ids",
+            "file_id",
+            "file_ids",
+            "document_id",
+            "document_ids",
+        )
+
+    def _has_kb_scope_args(self, args: dict[str, Any]) -> bool:
+        for key in self._kb_scope_arg_keys():
+            value = (args or {}).get(key)
+            if value is None or value == "" or value == [] or value == {}:
+                continue
+            return True
+        return False
+
+    def _limit_unscoped_kb_query_count(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(args, dict):
+            return {}
+        out = dict(args)
+        max_count = int(getattr(self.valves, "KB_UNSCOPED_QUERY_MAX_COUNT", 5))
+        for key in ("count", "limit", "top_k", "k"):
+            if key not in out:
+                continue
+            try:
+                value = int(out.get(key))
+            except Exception:
+                continue
+            if value > max_count:
+                out[key] = max_count
+        return out
+
+    def _kb_query_discovery_guard_message(
+        self,
+        *,
+        original_args: dict[str, Any],
+        discovery_tools: list[str],
+    ) -> str:
+        query = self._query_from_args(original_args)
+        tools = ", ".join(discovery_tools) if discovery_tools else "search_knowledge_files"
+        return (
+            "Skipped unscoped query_knowledge_files to avoid a slow all-knowledge-base semantic search. "
+            f"First call a KB discovery tool ({tools}) to identify the relevant database/knowledge base/files. "
+            "Then call query_knowledge_files with the narrowed scope if the schema supports it "
+            "(knowledge_id, collection_id, database_id, file_id, document_id or similar) and use count 3-5. "
+            f"Original query: {truncate_text(query, 500)}"
+        )
+
+    def _should_guard_unscoped_kb_query(
+        self,
+        *,
+        tool_name: str,
+        args: dict[str, Any],
+        tools_dict: dict[str, Any],
+        extra_params: dict[str, Any],
+    ) -> tuple[bool, list[str]]:
+        if not getattr(self.valves, "KB_FIRST_DISCOVERY", True):
+            return False, []
+        if not self._is_kb_query_tool_name(tool_name):
+            return False, []
+        if self._has_kb_scope_args(args):
+            return False, []
+        if extra_params.get("__kb_discovery_seen__"):
+            return False, []
+        discovery_tools = self._available_kb_discovery_tool_names(tools_dict)
+        if not discovery_tools:
+            return False, []
+        gate_count = int(extra_params.get("__kb_query_gate_count__") or 0)
+        if gate_count >= int(getattr(self.valves, "KB_MAX_DISCOVERY_GATES", 2)):
+            return False, discovery_tools
+        return True, discovery_tools
+
     async def _execute_tool_call(
         self,
         tc: dict[str, Any],
@@ -965,6 +1068,53 @@ class Pipe:
         tool_name = self._tool_call_name(tc)
         args = self._tool_call_args(tc)
         started = time.time()
+        aliases = extra_params.get("__tool_aliases__") or {}
+        tool_key = aliases.get(tool_name, tool_name) if isinstance(aliases, dict) else tool_name
+        tool = tools_dict.get(tool_key)
+        if not tool:
+            return {
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "content": f"Tool {tool_name!r} not found",
+            }
+
+        should_guard, discovery_tools = self._should_guard_unscoped_kb_query(
+            tool_name=tool_name,
+            args=args,
+            tools_dict=tools_dict,
+            extra_params=extra_params,
+        )
+        if should_guard:
+            extra_params["__kb_query_gate_count__"] = int(
+                extra_params.get("__kb_query_gate_count__") or 0
+            ) + 1
+            message = self._kb_query_discovery_guard_message(
+                original_args=args,
+                discovery_tools=discovery_tools,
+            )
+            await self._emit(
+                event_emitter,
+                "⏭️ Skipped unscoped KB query; requesting KB/file discovery first",
+                done=False,
+            )
+            return {
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "content": message,
+                "guarded": True,
+            }
+
+        if self._is_kb_query_tool_name(tool_name) and not self._has_kb_scope_args(args):
+            limited_args = self._limit_unscoped_kb_query_count(args)
+            if limited_args != args:
+                await self._emit(
+                    event_emitter,
+                    "⚖️ Reduced unscoped KB query count to "
+                    f"{getattr(self.valves, 'KB_UNSCOPED_QUERY_MAX_COUNT', 5)}",
+                    done=False,
+                )
+                args = limited_args
+
         await self._emit(
             event_emitter,
             f"🛠️ Running tool: {tool_name}"
@@ -975,15 +1125,7 @@ class Pipe:
             ),
             done=False,
         )
-        aliases = extra_params.get("__tool_aliases__") or {}
-        tool_key = aliases.get(tool_name, tool_name) if isinstance(aliases, dict) else tool_name
-        tool = tools_dict.get(tool_key)
-        if not tool:
-            return {
-                "tool_call_id": tool_call_id,
-                "tool_name": tool_name,
-                "content": f"Tool {tool_name!r} not found",
-            }
+
         try:
             if tool.get("direct"):
                 event_call = extra_params.get("__event_call__")
@@ -1032,6 +1174,8 @@ class Pipe:
                 )
             text = self._stringify(result)
             self._collect_sources(tool_name, args, result, text, extra_params)
+            if self._is_kb_discovery_tool_name(tool_name):
+                extra_params["__kb_discovery_seen__"] = True
             await self._emit(
                 event_emitter,
                 f"✅ Tool finished: {tool_name} ({time.time() - started:.1f}s)",
@@ -1083,87 +1227,6 @@ class Pipe:
         )
 
     # ------------------------- Scoping -------------------------
-
-    def _infer_helper_tool_intent(self, query: str) -> set[str]:
-        """Infer which injected REST helper families are worth exposing.
-
-        This is intentionally conservative: it only affects extra injected REST
-        helpers, not native OpenWebUI tools already selected by the user/model.
-        """
-        q = (query or "").lower()
-        intents: set[str] = set()
-
-        explicit_scope = self._explicit_tool_scope(query)
-        if explicit_scope in {"web", "gis"}:
-            intents.add(explicit_scope)
-            return intents
-        if explicit_scope == "kb":
-            return intents
-
-        gis_terms = [
-            "gis",
-            "гис",
-            "arcgis",
-            "qgis",
-            "map",
-            "maps",
-            "mapping",
-            "geospatial",
-            "geojson",
-            "shapefile",
-            "layer",
-            "layers",
-            "feature",
-            "features",
-            "project",
-            "spatial",
-            "bbox",
-            "extent",
-            "crs",
-            "wfs",
-            "wms",
-            "карта",
-            "карты",
-            "слой",
-            "слои",
-            "объект",
-            "объекты",
-            "геодан",
-            "пространствен",
-        ]
-        web_terms = [
-            "web",
-            "internet",
-            "online",
-            "google",
-            "browser",
-            "url",
-            "http://",
-            "https://",
-            "site:",
-            "current",
-            "latest",
-            "today",
-            "news",
-            "recent",
-            "public",
-            "external",
-            "интернет",
-            "веб",
-            "гугл",
-            "сайт",
-            "ссылк",
-            "новост",
-            "последн",
-            "актуальн",
-            "сегодня",
-        ]
-
-        if any(term in q for term in gis_terms):
-            intents.add("gis")
-        if any(term in q for term in web_terms):
-            intents.add("web")
-        return intents
 
     def _explicit_tool_scope(self, query: str) -> Optional[str]:
         q = (query or "").lower()
@@ -1653,12 +1716,24 @@ class Pipe:
             if not isinstance(spec, dict):
                 continue
             params = spec.get("parameters") or {"type": "object", "properties": {}}
+            exposed_name = str(spec.get("name") or name)
+            description = str(spec.get("description") or name)
+            if self._is_kb_query_tool_name(exposed_name):
+                description = (
+                    description
+                    + " IMPORTANT: before using this tool, first discover the relevant knowledge base/files with list/search knowledge tools. Avoid unscoped all-database queries; pass knowledge_id/collection_id/database_id/file_id/document_id if the schema supports it, and start with count 3-5."
+                )
+            elif self._is_kb_discovery_tool_name(exposed_name):
+                description = (
+                    description
+                    + " Use this before query_knowledge_files to narrow the database, knowledge base, collection, or file set."
+                )
             out.append(
                 {
                     "type": "function",
                     "function": {
-                        "name": spec.get("name") or name,
-                        "description": spec.get("description") or name,
+                        "name": exposed_name,
+                        "description": description,
                         "parameters": params,
                     },
                 }
