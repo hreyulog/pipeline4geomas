@@ -12,7 +12,7 @@ from typing import Any, Optional, ClassVar
 import httpx
 from pydantic import BaseModel, Field
 
-VERSION = "0.9.0-openwebui-model-specialists"
+VERSION = "0.9.2-openwebui-model-specialists-no-delegate-prompts"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -56,6 +56,9 @@ class Pipe:
             "MAIN_MAX_ITERATIONS": 4,
             "OPENWEBUI_AGENT_TIMEOUT_SECONDS": 300.0,
             "OPENWEBUI_AGENT_CHAT_ENDPOINTS": "/api/chat/completions,/api/v1/chat/completions,/chat/completions",
+            "OPENWEBUI_AGENT_MODEL_ENDPOINTS": "/api/v1/models/model,/api/models/model,/api/v1/models/{model_id},/api/models/{model_id}",
+            "OPENWEBUI_DELEGATE_FETCH_MODEL_CONFIG": True,
+            "OPENWEBUI_DELEGATE_FULL_CHAT_PAYLOAD": True,
             "AGENT_HISTORY_ENABLED": True,
             "AGENT_HISTORY_MAX_MESSAGES": 16,
             "AGENT_HISTORY_ITEM_MAX_CHARS": 1800,
@@ -72,6 +75,7 @@ class Pipe:
             "UI_AGENT_RESULT_MAX_CHARS": 520,
             "UI_ERROR_MAX_CHARS": 900,
             "FINAL_SYNTHESIS_USE_STREAM": False,
+            "SHOW_INTERNAL_ERROR_DETAILS": True,
         }
 
         def __getattr__(self, name: str) -> Any:
@@ -119,7 +123,9 @@ class Pipe:
             yield json.dumps({"title": "🔎 Research"}, ensure_ascii=False)
             return
 
-        await self._emit(__event_emitter__, f"🧭 Multi-agent pipe started v{VERSION}", done=False)
+        await self._emit(
+            __event_emitter__, f"🧭 Multi-agent pipe started v{VERSION}", done=False
+        )
         await self._emit(
             __event_emitter__,
             f"🤖 Router LLM: {self.valves.LLM_BASE_URL.rstrip('/')} | model: {self.valves.LLM_MODEL}",
@@ -127,7 +133,7 @@ class Pipe:
         )
         await self._emit(
             __event_emitter__,
-            "🧩 OpenWebUI specialist models | "
+            "🧩 OpenWebUI specialist models (own model prompts) | "
             f"KB={self.valves.KB_AGENT_MODEL_ID} | "
             f"GIS={self.valves.GIS_AGENT_MODEL_ID} | "
             f"WEB={self.valves.WEB_AGENT_MODEL_ID}",
@@ -154,7 +160,9 @@ class Pipe:
         }
 
         specialist_scope = self._explicit_specialist_scope(query)
-        specialist_tools = self._make_specialist_agent_tools(extra_params, specialist_scope)
+        specialist_tools = self._make_specialist_agent_tools(
+            extra_params, specialist_scope
+        )
         await self._emit(
             __event_emitter__,
             f"🧠 Main agent → {', '.join(sorted(specialist_tools))} | specialists are OpenWebUI model delegates",
@@ -172,18 +180,37 @@ class Pipe:
                 max_iterations=int(getattr(self.valves, "MAIN_MAX_ITERATIONS", 4)),
             )
         except Exception as exc:
-            self._debug("main_agent_failed", f"{type(exc).__name__}: {exc}")
-            await self._emit(__event_emitter__, f"❌ Main agent failed: {type(exc).__name__}", done=True)
-            yield "Main agent failed. Check server logs for details."
+            err = f"{type(exc).__name__}: {truncate_text(str(exc), int(getattr(self.valves, 'UI_ERROR_MAX_CHARS', 900)))}"
+            self._debug("main_agent_failed", err)
+            show_details = bool(getattr(self.valves, "SHOW_INTERNAL_ERROR_DETAILS", True))
+            await self._emit(
+                __event_emitter__,
+                f"❌ Main agent failed: {err if show_details else type(exc).__name__}",
+                done=True,
+            )
+            if show_details:
+                yield f"Main agent failed: {err}"
+            else:
+                yield "Main agent failed. Check server logs for details."
             return
 
-        prepared_sources = self._prepare_sources(extra_params.get("__tool_sources__") or [], query=query)
+        prepared_sources = self._prepare_sources(
+            extra_params.get("__tool_sources__") or [], query=query
+        )
         if prepared_sources:
-            await self._emit(__event_emitter__, f"🔖 Citation sources prepared: {len(prepared_sources)}", done=False)
+            await self._emit(
+                __event_emitter__,
+                f"🔖 Citation sources prepared: {len(prepared_sources)}",
+                done=False,
+            )
             await self._emit_openwebui_citations(__event_emitter__, prepared_sources)
 
         specialist_packets = extra_params.get("__specialist_packets__") or []
-        await self._emit(__event_emitter__, f"🧩 Final synthesis from {len(specialist_packets)} specialist packet(s)", done=False)
+        await self._emit(
+            __event_emitter__,
+            f"🧩 Final synthesis from {len(specialist_packets)} specialist packet(s)",
+            done=False,
+        )
 
         final_messages = self._build_final_synthesis_messages(
             user_query=query,
@@ -194,14 +221,20 @@ class Pipe:
             extra_params=extra_params,
         )
         final_messages = self._inject_citation_context(final_messages, prepared_sources)
-        final_fallback = self._fallback_synthesis_from_packets(query, specialist_packets, prepared_sources)
+        final_fallback = self._fallback_synthesis_from_packets(
+            query, specialist_packets, prepared_sources
+        )
 
-        use_stream_for_synthesis = bool(getattr(self.valves, "FINAL_SYNTHESIS_USE_STREAM", False))
+        use_stream_for_synthesis = bool(
+            getattr(self.valves, "FINAL_SYNTHESIS_USE_STREAM", False)
+        )
         final_answer_for_history = ""
         if self.valves.STREAM_FINAL_ANSWER and use_stream_for_synthesis:
             emitted = False
             chunks: list[str] = []
-            async for chunk in self._final_without_tools_stream(final_messages, synthesis=True):
+            async for chunk in self._final_without_tools_stream(
+                final_messages, synthesis=True
+            ):
                 emitted = True
                 chunks.append(str(chunk))
                 yield chunk
@@ -216,8 +249,14 @@ class Pipe:
             final_answer_for_history = answer or final_fallback
             yield final_answer_for_history
 
-        self._append_user_history_dialogue(extra_params, query, final_answer_for_history)
-        await self._emit(__event_emitter__, f"✅ Multi-agent pipe finished in {time.time() - started:.1f}s", done=True)
+        self._append_user_history_dialogue(
+            extra_params, query, final_answer_for_history
+        )
+        await self._emit(
+            __event_emitter__,
+            f"✅ Multi-agent pipe finished in {time.time() - started:.1f}s",
+            done=True,
+        )
 
     # ------------------------------------------------------------------
     # Prompts
@@ -254,38 +293,13 @@ Core routing rules:
 11. Do not invent citations or facts.
 """.strip())
 
-    def _specialist_delegate_prompt(self, agent_name: str, source_class: str) -> str:
-        if agent_name == "kb_agent":
-            return """
-You are being called as the dedicated KB/document specialist inside a larger multi-agent pipeline.
-Use only your configured OpenWebUI Knowledge Base / document capabilities.
-Do not use GIS. Do not use web. Do not use internal knowledge as evidence.
-Return source-grounded KB findings with real citations when available.
-If no machine-readable KB citations or document sources are available, say that clearly and mark claims as not citable.
-Do not simulate tool calls in text. Do not invent filenames, citation numbers, reserves, coordinates, years, or license numbers.
-""".strip()
-        if agent_name == "gis_agent":
-            return """
-You are being called as the dedicated GIS specialist inside a larger multi-agent pipeline.
-Use only your configured OpenWebUI GIS/map/spatial tools and GIS-accessible evidence.
-Do not use KB. Do not use web.
-Return project IDs, layer IDs, feature IDs, coordinates/extents, layer metadata, attachment metadata, and exact tool/source metadata when available.
-If an API endpoint fails, preserve the limitation and do not invent unavailable geometry.
-""".strip()
-        return """
-You are being called as the dedicated public web specialist inside a larger multi-agent pipeline.
-Use only your configured OpenWebUI web-search/public-source capabilities.
-Do not use KB. Do not use GIS.
-Prefer official, regulatory, scientific, registry, company, and reputable sources.
-Return source title, URL, date when available, and concise relevance.
-Do not invent URLs, citation numbers, or dates.
-""".strip()
-
     # ------------------------------------------------------------------
     # Agent dialogue history
     # ------------------------------------------------------------------
 
-    def _session_key(self, body: dict, metadata: dict[str, Any], chat_id: Optional[str]) -> str:
+    def _session_key(
+        self, body: dict, metadata: dict[str, Any], chat_id: Optional[str]
+    ) -> str:
         key = chat_id or (metadata or {}).get("chat_id") or (body or {}).get("chat_id")
         if key:
             return str(key)
@@ -296,7 +310,11 @@ Do not invent URLs, citation numbers, or dates.
             self._agent_history_dialogues[session_key] = {
                 "user_history_dialogue": [],
                 "agents_history_dialogue": [],
-                "specialist_history_dialogue": {"kb_agent": [], "gis_agent": [], "web_agent": []},
+                "specialist_history_dialogue": {
+                    "kb_agent": [],
+                    "gis_agent": [],
+                    "web_agent": [],
+                },
             }
         else:
             root = self._agent_history_dialogues[session_key]
@@ -310,27 +328,43 @@ Do not invent URLs, citation numbers, or dates.
     def _get_dialogue_root(self, extra_params: dict[str, Any]) -> dict[str, Any]:
         session_key = str(extra_params.get("__session_key__") or "")
         if not session_key:
-            return {"user_history_dialogue": [], "agents_history_dialogue": [], "specialist_history_dialogue": {}}
+            return {
+                "user_history_dialogue": [],
+                "agents_history_dialogue": [],
+                "specialist_history_dialogue": {},
+            }
         return self._ensure_agent_history_dialogues(session_key)
 
-    def _get_user_history_dialogue(self, extra_params: dict[str, Any]) -> list[dict[str, str]]:
+    def _get_user_history_dialogue(
+        self, extra_params: dict[str, Any]
+    ) -> list[dict[str, str]]:
         if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
             return []
-        return self._get_dialogue_root(extra_params).setdefault("user_history_dialogue", [])
+        return self._get_dialogue_root(extra_params).setdefault(
+            "user_history_dialogue", []
+        )
 
-    def _get_agents_history_dialogue(self, extra_params: dict[str, Any]) -> list[dict[str, str]]:
+    def _get_agents_history_dialogue(
+        self, extra_params: dict[str, Any]
+    ) -> list[dict[str, str]]:
         if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
             return []
-        return self._get_dialogue_root(extra_params).setdefault("agents_history_dialogue", [])
+        return self._get_dialogue_root(extra_params).setdefault(
+            "agents_history_dialogue", []
+        )
 
-    def _format_dialogue_items(self, items: list[dict[str, Any]], max_chars: int) -> str:
+    def _format_dialogue_items(
+        self, items: list[dict[str, Any]], max_chars: int
+    ) -> str:
         lines: list[str] = []
         total = 0
         for item in reversed(items or []):
             role = item.get("role") or item.get("type") or "entry"
             if "from" in item or "to" in item:
                 role = f"{item.get('from', '')}→{item.get('to', '')}:{item.get('type', 'message')}"
-            content = item.get("content") or item.get("summary") or item.get("task") or ""
+            content = (
+                item.get("content") or item.get("summary") or item.get("task") or ""
+            )
             if item.get("constraints"):
                 content += f" | constraints: {item.get('constraints')}"
             if item.get("status"):
@@ -343,20 +377,40 @@ Do not invent URLs, citation numbers, or dates.
         lines.reverse()
         return "\n".join(lines)
 
-    def _agent_history_context_messages(self, agent_name: str, extra_params: dict[str, Any]) -> list[dict[str, str]]:
+    def _agent_history_context_messages(
+        self, agent_name: str, extra_params: dict[str, Any]
+    ) -> list[dict[str, str]]:
         if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
             return []
         max_chars = int(getattr(self.valves, "AGENT_HISTORY_CONTEXT_MAX_CHARS", 9000))
         messages: list[dict[str, str]] = []
-        user_history_text = self._format_dialogue_items(self._get_user_history_dialogue(extra_params), max_chars // 2)
+        user_history_text = self._format_dialogue_items(
+            self._get_user_history_dialogue(extra_params), max_chars // 2
+        )
         if user_history_text:
-            messages.append({"role": "system", "content": "Previous user-facing dialogue. Use for continuity only; not a source citation.\n" + user_history_text})
-        agents_history_text = self._format_dialogue_items(self._get_agents_history_dialogue(extra_params), max_chars // 2)
+            messages.append(
+                {
+                    "role": "system",
+                    "content": "Previous user-facing dialogue. Use for continuity only; not a source citation.\n"
+                    + user_history_text,
+                }
+            )
+        agents_history_text = self._format_dialogue_items(
+            self._get_agents_history_dialogue(extra_params), max_chars // 2
+        )
         if agent_name == "main_agent" and agents_history_text:
-            messages.append({"role": "system", "content": "Previous main-agent/specialist communication. Use for routing continuity only.\n" + agents_history_text})
+            messages.append(
+                {
+                    "role": "system",
+                    "content": "Previous main-agent/specialist communication. Use for routing continuity only.\n"
+                    + agents_history_text,
+                }
+            )
         return messages
 
-    def _append_user_history_dialogue(self, extra_params: dict[str, Any], user_text: str, assistant_text: str) -> None:
+    def _append_user_history_dialogue(
+        self, extra_params: dict[str, Any], user_text: str, assistant_text: str
+    ) -> None:
         if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
             return
         history = self._get_user_history_dialogue(extra_params)
@@ -364,10 +418,14 @@ Do not invent URLs, citation numbers, or dates.
         if user_text:
             history.append({"role": "user", "content": truncate_text(user_text, limit)})
         if assistant_text:
-            history.append({"role": "assistant", "content": truncate_text(assistant_text, limit)})
+            history.append(
+                {"role": "assistant", "content": truncate_text(assistant_text, limit)}
+            )
         self._trim_dialogue(history)
 
-    def _append_agents_history_dialogue(self, extra_params: dict[str, Any], entry: dict[str, Any]) -> None:
+    def _append_agents_history_dialogue(
+        self, extra_params: dict[str, Any], entry: dict[str, Any]
+    ) -> None:
         if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
             return
         history = self._get_agents_history_dialogue(extra_params)
@@ -389,8 +447,12 @@ Do not invent URLs, citation numbers, or dates.
     # Specialist wrappers: all are OpenWebUI model delegates
     # ------------------------------------------------------------------
 
-    def _make_specialist_agent_tools(self, extra_params: dict[str, Any], scope: Optional[str] = None) -> dict[str, Any]:
-        async def kb_agent(task: str, constraints: str = "", expected_output: str = "") -> str:
+    def _make_specialist_agent_tools(
+        self, extra_params: dict[str, Any], scope: Optional[str] = None
+    ) -> dict[str, Any]:
+        async def kb_agent(
+            task: str, constraints: str = "", expected_output: str = ""
+        ) -> str:
             return await self._run_openwebui_model_agent(
                 agent_name="kb_agent",
                 source_class="KB",
@@ -401,7 +463,9 @@ Do not invent URLs, citation numbers, or dates.
                 extra_params=extra_params,
             )
 
-        async def gis_agent(task: str, constraints: str = "", expected_output: str = "") -> str:
+        async def gis_agent(
+            task: str, constraints: str = "", expected_output: str = ""
+        ) -> str:
             return await self._run_openwebui_model_agent(
                 agent_name="gis_agent",
                 source_class="GIS",
@@ -412,7 +476,9 @@ Do not invent URLs, citation numbers, or dates.
                 extra_params=extra_params,
             )
 
-        async def web_agent(task: str, constraints: str = "", expected_output: str = "") -> str:
+        async def web_agent(
+            task: str, constraints: str = "", expected_output: str = ""
+        ) -> str:
             return await self._run_openwebui_model_agent(
                 agent_name="web_agent",
                 source_class="WEB",
@@ -431,9 +497,18 @@ Do not invent URLs, citation numbers, or dates.
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "task": {"type": "string", "description": "Specialist task. Pass the original user request or source-specific subtask."},
-                            "constraints": {"type": "string", "description": "Source/tool/output constraints only."},
-                            "expected_output": {"type": "string", "description": "Expected output shape. Keep brief."},
+                            "task": {
+                                "type": "string",
+                                "description": "Specialist task. Pass the original user request or source-specific subtask.",
+                            },
+                            "constraints": {
+                                "type": "string",
+                                "description": "Source/tool/output constraints only.",
+                            },
+                            "expected_output": {
+                                "type": "string",
+                                "description": "Expected output shape. Keep brief.",
+                            },
                         },
                         "required": ["task"],
                     },
@@ -442,9 +517,21 @@ Do not invent URLs, citation numbers, or dates.
             }
 
         all_agents = {
-            "kb_agent": agent_tool("kb_agent", "Delegate KB/document evidence work to the configured OpenWebUI KB model.", kb_agent),
-            "gis_agent": agent_tool("gis_agent", "Delegate GIS/spatial/map work to the configured OpenWebUI GIS model.", gis_agent),
-            "web_agent": agent_tool("web_agent", "Delegate public web/current-source work to the configured OpenWebUI Web model.", web_agent),
+            "kb_agent": agent_tool(
+                "kb_agent",
+                "Delegate KB/document evidence work to the configured OpenWebUI KB model.",
+                kb_agent,
+            ),
+            "gis_agent": agent_tool(
+                "gis_agent",
+                "Delegate GIS/spatial/map work to the configured OpenWebUI GIS model.",
+                gis_agent,
+            ),
+            "web_agent": agent_tool(
+                "web_agent",
+                "Delegate public web/current-source work to the configured OpenWebUI Web model.",
+                web_agent,
+            ),
         }
         if scope in {"kb", "gis", "web"}:
             return {f"{scope}_agent": all_agents[f"{scope}_agent"]}
@@ -465,7 +552,11 @@ Do not invent URLs, citation numbers, or dates.
         ran = extra_params.setdefault("__ran_specialists__", {})
         if agent_name in ran:
             cached = ran.get(agent_name) or {}
-            await self._emit(event_emitter, f"↩️ {agent_name} already ran; reusing packet", done=False)
+            await self._emit(
+                event_emitter,
+                f"↩️ {agent_name} already ran; reusing packet",
+                done=False,
+            )
             return json.dumps(cached, ensure_ascii=False, indent=2)
 
         interaction_id = self._next_agent_interaction_id(extra_params)
@@ -477,33 +568,46 @@ Do not invent URLs, citation numbers, or dates.
                 "web_agent": "skilledagent-web",
             }.get(agent_name, "")
 
-        self._append_agents_history_dialogue(extra_params, {
-            "type": "handoff",
-            "from": "main_agent",
-            "to": agent_name,
-            "interaction_id": str(interaction_id),
-            "task": task,
-            "constraints": constraints,
-            "expected_output": expected_output,
-            "execution": "openwebui_model_agent",
-            "model": model_id,
-            "source_class": source_class,
-        })
-        await self._emit_agent_handoff(event_emitter, interaction_id=interaction_id, agent_name=agent_name, task=task, constraints=constraints, expected_output=expected_output)
-        await self._emit(event_emitter, f"🤖 {agent_name} delegated to OpenWebUI model: {model_id}", done=False)
+        self._append_agents_history_dialogue(
+            extra_params,
+            {
+                "type": "handoff",
+                "from": "main_agent",
+                "to": agent_name,
+                "interaction_id": str(interaction_id),
+                "task": task,
+                "constraints": constraints,
+                "expected_output": expected_output,
+                "execution": "openwebui_model_agent",
+                "model": model_id,
+                "source_class": source_class,
+            },
+        )
+        await self._emit_agent_handoff(
+            event_emitter,
+            interaction_id=interaction_id,
+            agent_name=agent_name,
+            task=task,
+            constraints=constraints,
+            expected_output=expected_output,
+        )
+        await self._emit(
+            event_emitter,
+            f"🤖 {agent_name} delegated to OpenWebUI model: {model_id}",
+            done=False,
+        )
 
         original_request = str(extra_params.get("__latest_user_query__") or "").strip()
-        delegate_instruction = self._specialist_delegate_prompt(agent_name, source_class)
+        # Do NOT inject a secondary specialist system prompt here.
+        # The delegated OpenWebUI model's own System Prompt is authoritative.
+        # The pipe only passes a user-level handoff task envelope.
         user_content = (
             f"Original user request (authoritative):\n{original_request or task}\n\n"
             f"Router note / specialist task:\n{task}\n\n"
-            f"Constraints:\n{constraints or 'None'}\n\n"
-            f"Expected output:\n{expected_output or 'Return a source-cited specialist evidence report.'}\n\n"
-            f"Source class for your answer: {source_class}.\n"
-            f"{delegate_instruction}"
+            f"Constraints from router/user:\n{constraints or 'None'}\n\n"
+            f"Expected output requested by router:\n{expected_output or 'Return your specialist report.'}"
         )
         messages = [
-            {"role": "system", "content": delegate_instruction},
             *self._agent_history_context_messages(agent_name, extra_params),
             {"role": "user", "content": user_content},
         ]
@@ -513,29 +617,51 @@ Do not invent URLs, citation numbers, or dates.
         citation_count = 0
         status = "completed"
         try:
-            payload = self._build_openwebui_model_payload(
+            payload = await self._build_openwebui_model_payload(
                 model_id=model_id,
                 agent_name=agent_name,
                 source_class=source_class,
                 messages=messages,
                 extra_params=extra_params,
             )
-            raw_response = await self._openwebui_model_chat_completion(payload, extra_params)
+            if self._ui_verbose():
+                feat_preview = ",".join(
+                    k for k, v in (payload.get("features") or {}).items() if bool(v)
+                )
+                tool_preview = ",".join(
+                    str(x) for x in (payload.get("tool_ids") or [])[:6]
+                )
+                await self._emit(
+                    event_emitter,
+                    f"🧩 {agent_name} delegate payload | features={truncate_text(feat_preview, 180)} | tool_ids={truncate_text(tool_preview, 180)}",
+                    done=False,
+                )
+            raw_response = await self._openwebui_model_chat_completion(
+                payload, extra_params
+            )
             result_text = self._extract_openwebui_model_text(raw_response).strip()
             if not result_text:
                 raise RuntimeError("OpenWebUI model returned empty content")
             before = len(extra_params.get("__tool_sources__") or [])
-            self._collect_openwebui_model_sources(agent_name, source_class, {"task": task}, raw_response, extra_params)
+            self._collect_openwebui_model_sources(
+                agent_name, source_class, {"task": task}, raw_response, extra_params
+            )
             after = len(extra_params.get("__tool_sources__") or [])
             citation_count = max(0, after - before)
-            await self._emit(event_emitter, f"✅ {agent_name} OpenWebUI model done ({time.time() - started:.1f}s)", done=False)
+            await self._emit(
+                event_emitter,
+                f"✅ {agent_name} OpenWebUI model done ({time.time() - started:.1f}s)",
+                done=False,
+            )
         except Exception as exc:
             status = "openwebui_model_failed"
             result_text = (
                 f"OpenWebUI model delegate failed for {agent_name}; no internal specialist tool-loop fallback is enabled: "
                 f"{type(exc).__name__}: {truncate_text(str(exc), int(getattr(self.valves, 'UI_ERROR_MAX_CHARS', 900)))}"
             )
-            await self._emit(event_emitter, f"❌ {agent_name} OpenWebUI model failed", done=False)
+            await self._emit(
+                event_emitter, f"❌ {agent_name} OpenWebUI model failed", done=False
+            )
             self._debug(f"{agent_name}_openwebui_model_failed", result_text)
 
         packet = self._make_specialist_result_packet(
@@ -546,7 +672,12 @@ Do not invent URLs, citation numbers, or dates.
             expected_output=expected_output,
             result_text=result_text,
         )
-        packet["status"] = status
+        if status != "completed":
+            packet["status"] = status
+        else:
+            # Preserve the packet-level partial/error heuristic from
+            # _make_specialist_result_packet instead of overwriting it.
+            status = str(packet.get("status") or status)
         packet["execution"] = "openwebui_model_agent"
         packet["model"] = model_id
         packet["citation_count"] = int(citation_count)
@@ -560,18 +691,26 @@ Do not invent URLs, citation numbers, or dates.
         if isinstance(packets, list):
             packets.append(packet)
         ran[agent_name] = packet
-        self._append_agents_history_dialogue(extra_params, {
-            "type": "return",
-            "from": agent_name,
-            "to": "main_agent",
-            "interaction_id": str(interaction_id),
-            "status": status,
-            "summary": packet.get("summary") or result_text,
-            "execution": "openwebui_model_agent",
-            "model": model_id,
-            "source_class": source_class,
-        })
-        await self._emit_agent_return(event_emitter, interaction_id=interaction_id, agent_name=agent_name, result_text=packet.get("summary") or result_text)
+        self._append_agents_history_dialogue(
+            extra_params,
+            {
+                "type": "return",
+                "from": agent_name,
+                "to": "main_agent",
+                "interaction_id": str(interaction_id),
+                "status": status,
+                "summary": packet.get("summary") or result_text,
+                "execution": "openwebui_model_agent",
+                "model": model_id,
+                "source_class": source_class,
+            },
+        )
+        await self._emit_agent_return(
+            event_emitter,
+            interaction_id=interaction_id,
+            agent_name=agent_name,
+            result_text=packet.get("summary") or result_text,
+        )
         return json.dumps(packet, ensure_ascii=False, indent=2)
 
     # ------------------------------------------------------------------
@@ -591,12 +730,20 @@ Do not invent URLs, citation numbers, or dates.
     ) -> dict[str, Any]:
         history_context = self._agent_history_context_messages(agent_name, extra_params)
         stripped_messages = self._strip_tool_messages(messages)
-        current_messages = [{"role": "system", "content": system_prompt}, *history_context, *stripped_messages]
+        current_messages = [
+            {"role": "system", "content": system_prompt},
+            *history_context,
+            *stripped_messages,
+        ]
         tools_param = self._build_openai_tools_param(tools_dict)
         executed: dict[str, int] = {}
 
         for iteration in range(1, max(1, max_iterations) + 1):
-            await self._emit(event_emitter, f"🔁 {agent_name} {iteration}/{max_iterations}", done=False)
+            await self._emit(
+                event_emitter,
+                f"🔁 {agent_name} {iteration}/{max_iterations}",
+                done=False,
+            )
             response = await self._external_chat_completion(
                 messages=current_messages,
                 tools_param=tools_param,
@@ -610,40 +757,83 @@ Do not invent URLs, citation numbers, or dates.
                 current_messages.append({"role": "assistant", "content": content})
                 return {"content": content, "messages": current_messages}
 
-            current_messages.append({"role": "assistant", "content": content or None, "tool_calls": tool_calls})
+            current_messages.append(
+                {
+                    "role": "assistant",
+                    "content": content or None,
+                    "tool_calls": tool_calls,
+                }
+            )
             names = [self._tool_call_name(tc) for tc in tool_calls]
-            await self._emit(event_emitter, f"🧰 {agent_name}: {self._summarize_tool_names(names)}", done=False)
+            await self._emit(
+                event_emitter,
+                f"🧰 {agent_name}: {self._summarize_tool_names(names)}",
+                done=False,
+            )
 
             filtered = []
             for tc in tool_calls:
                 name = self._tool_call_name(tc)
                 args = self._tool_call_args(tc)
-                sig = name + ":" + json.dumps(args, ensure_ascii=False, sort_keys=True)[:500]
+                sig = (
+                    name
+                    + ":"
+                    + json.dumps(args, ensure_ascii=False, sort_keys=True)[:500]
+                )
                 executed[sig] = executed.get(sig, 0) + 1
                 if executed[sig] > 1:
-                    await self._emit(event_emitter, f"⚠️ skipped repeated {name}", done=False)
+                    await self._emit(
+                        event_emitter, f"⚠️ skipped repeated {name}", done=False
+                    )
                     continue
                 filtered.append(tc)
 
             if not filtered:
-                current_messages.append({"role": "user", "content": "Repeated specialist calls were skipped. Provide the best routing completion from packets gathered so far."})
+                current_messages.append(
+                    {
+                        "role": "user",
+                        "content": "Repeated specialist calls were skipped. Provide the best routing completion from packets gathered so far.",
+                    }
+                )
                 continue
 
             for tc in filtered:
-                result = await self._execute_tool_call(tc, tools_dict, extra_params, event_emitter)
-                current_messages.append({"role": "tool", "tool_call_id": result["tool_call_id"], "content": result.get("content", "")})
+                result = await self._execute_tool_call(
+                    tc, tools_dict, extra_params, event_emitter
+                )
+                current_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": result["tool_call_id"],
+                        "content": result.get("content", ""),
+                    }
+                )
 
         content = "Routing completed; final synthesis required."
         current_messages.append({"role": "assistant", "content": content})
-        self._append_agents_history_dialogue(extra_params, {
-            "type": "routing_complete",
-            "from": "main_agent",
-            "to": "final_synthesis",
-            "summary": "Main routing iterations ended; specialist packets will be integrated by final review.",
-        })
-        return {"kind": "final_synthesis_required", "content": "", "messages": current_messages, "specialist_packets": extra_params.get("__specialist_packets__", [])}
+        self._append_agents_history_dialogue(
+            extra_params,
+            {
+                "type": "routing_complete",
+                "from": "main_agent",
+                "to": "final_synthesis",
+                "summary": "Main routing iterations ended; specialist packets will be integrated by final review.",
+            },
+        )
+        return {
+            "kind": "final_synthesis_required",
+            "content": "",
+            "messages": current_messages,
+            "specialist_packets": extra_params.get("__specialist_packets__", []),
+        }
 
-    async def _execute_tool_call(self, tc: dict[str, Any], tools_dict: dict[str, Any], extra_params: dict[str, Any], event_emitter) -> dict[str, Any]:
+    async def _execute_tool_call(
+        self,
+        tc: dict[str, Any],
+        tools_dict: dict[str, Any],
+        extra_params: dict[str, Any],
+        event_emitter,
+    ) -> dict[str, Any]:
         tool_call_id = self._tool_call_id(tc)
         tool_name = self._tool_call_name(tc)
         args = self._tool_call_args(tc)
@@ -651,24 +841,42 @@ Do not invent URLs, citation numbers, or dates.
         tool_key = aliases.get(tool_name, tool_name)
         tool = tools_dict.get(tool_key)
         if not tool:
-            return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": f"Tool {tool_name!r} not found"}
-        await self._emit(event_emitter, f"🛠️ {tool_name} {truncate_text(json.dumps(args, ensure_ascii=False), 120)}", done=False)
+            return {
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "content": f"Tool {tool_name!r} not found",
+            }
+        await self._emit(
+            event_emitter,
+            f"🛠️ {tool_name} {truncate_text(json.dumps(args, ensure_ascii=False), 120)}",
+            done=False,
+        )
         try:
             fn = tool.get("callable")
             if not callable(fn):
                 raise RuntimeError(f"Tool {tool_name} has no callable")
-            result = await self._call_function_with_supported_args(fn, args, extra_params)
-            return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": self._stringify(result)}
+            result = await self._call_function_with_supported_args(
+                fn, args, extra_params
+            )
+            return {
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "content": self._stringify(result),
+            }
         except Exception as exc:
             err = f"{tool_name} failed: {type(exc).__name__}: {truncate_text(str(exc), int(getattr(self.valves, 'UI_ERROR_MAX_CHARS', 900)))}"
             await self._emit(event_emitter, "❌ " + err, done=False)
-            return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": err}
+            return {
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "content": err,
+            }
 
     # ------------------------------------------------------------------
     # OpenWebUI model delegate calls
     # ------------------------------------------------------------------
 
-    def _build_openwebui_model_payload(
+    async def _build_openwebui_model_payload(
         self,
         *,
         model_id: str,
@@ -677,39 +885,409 @@ Do not invent URLs, citation numbers, or dates.
         messages: list[dict[str, Any]],
         extra_params: dict[str, Any],
     ) -> dict[str, Any]:
+        """Build a full OpenWebUI chat payload for delegated model agents.
+
+        This intentionally resembles the payload created by the OpenWebUI chat UI
+        more than a bare OpenAI-compatible request. The delegated specialist model
+        must receive its model configuration, feature flags, tool ids, files,
+        user/chat metadata, and session identifiers so OpenWebUI can attach the
+        model's native tools/skills/builtins.
+        """
+        model_config = {}
+        if bool(getattr(self.valves, "OPENWEBUI_DELEGATE_FETCH_MODEL_CONFIG", True)):
+            model_config = await self._get_openwebui_model_config(
+                model_id, extra_params
+            )
+
         metadata = dict(extra_params.get("__metadata__") or {})
-        metadata["delegated_specialist_agent"] = agent_name
-        metadata["execution"] = "openwebui_model_agent"
-        metadata["source_class"] = source_class
-        chat_id = extra_params.get("__chat_id__")
-        message_id = extra_params.get("__message_id__")
+        chat_id = extra_params.get("__chat_id__") or metadata.get("chat_id")
+        message_id = extra_params.get("__message_id__") or metadata.get("message_id")
+        session_key = extra_params.get("__session_key__")
+
+        features = self._delegate_agent_features(
+            agent_name=agent_name,
+            source_class=source_class,
+            model_config=model_config,
+            metadata=metadata,
+        )
+        tool_ids = self._delegate_agent_tool_ids(
+            agent_name=agent_name,
+            model_config=model_config,
+            metadata=metadata,
+        )
+
+        metadata.update(
+            {
+                "delegated_specialist_agent": agent_name,
+                "execution": "openwebui_model_agent",
+                "source_class": source_class,
+                "model": model_id,
+                "model_id": model_id,
+                "features": features,
+                "tool_ids": tool_ids,
+            }
+        )
         if chat_id:
             metadata.setdefault("chat_id", chat_id)
         if message_id:
+            metadata.setdefault("message_id", message_id)
             metadata.setdefault("parent_message_id", message_id)
-        return {
+        if session_key:
+            metadata.setdefault("session_id", str(session_key))
+
+        payload = {
             "model": model_id,
             "messages": self._normalize_messages_for_provider(messages),
             "stream": False,
             "metadata": metadata,
+            "features": features,
+            "tool_ids": tool_ids,
             "files": list(extra_params.get("__files__") or []),
         }
 
-    async def _openwebui_model_chat_completion(self, payload: dict[str, Any], extra_params: dict[str, Any]) -> Any:
+        # These top-level ids are accepted/ignored depending on OpenWebUI version.
+        # Keeping them top-level makes REST calls closer to the browser chat payload.
+        if chat_id:
+            payload["chat_id"] = chat_id
+        if message_id:
+            payload["message_id"] = message_id
+            payload["parent_message_id"] = message_id
+        if session_key:
+            payload["session_id"] = str(session_key)
+
+        # Some OpenWebUI versions use the selected model record to resolve tools.
+        # Supplying it when available helps delegated model calls behave like UI
+        # chats, while versions that do not use it simply ignore the field.
+        if isinstance(model_config, dict) and model_config:
+            payload["model_item"] = model_config
+            if model_config.get("params"):
+                payload.setdefault("params", model_config.get("params"))
+            if model_config.get("meta"):
+                payload.setdefault("model_meta", model_config.get("meta"))
+
+        return payload
+
+    def _as_plain_dict(self, value: Any) -> dict[str, Any]:
+        if value is None:
+            return {}
+        if isinstance(value, dict):
+            return value
+        for method in ("model_dump", "dict"):
+            fn = getattr(value, method, None)
+            if callable(fn):
+                try:
+                    data = fn()
+                    return data if isinstance(data, dict) else {}
+                except Exception:
+                    pass
+        try:
+            data = json.loads(json.dumps(value, default=str))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    async def _get_openwebui_model_config(
+        self, model_id: str, extra_params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Best-effort model lookup.
+
+        OpenWebUI UI chats load the selected model record before tool execution.
+        A bare /api/chat/completions call may not include enough model metadata
+        for delegated model agents. This helper tries internal APIs first, then
+        REST model endpoints, and silently returns {} if not available.
+        """
+        model_id = str(model_id or "").strip()
+        if not model_id:
+            return {}
+
         errors: list[str] = []
         request = extra_params.get("__request__")
         if request is not None:
             try:
-                return await self._openwebui_model_chat_completion_internal(payload, extra_params)
+                return await self._get_openwebui_model_config_internal(model_id)
             except Exception as exc:
-                errors.append(f"internal: {type(exc).__name__}: {truncate_text(str(exc), 500)}")
+                errors.append(
+                    f"internal model lookup: {type(exc).__name__}: {truncate_text(str(exc), 300)}"
+                )
+
         try:
-            return await self._openwebui_model_chat_completion_rest(payload, extra_params)
+            return await self._get_openwebui_model_config_rest(model_id, extra_params)
+        except Exception as exc:
+            errors.append(
+                f"rest model lookup: {type(exc).__name__}: {truncate_text(str(exc), 300)}"
+            )
+
+        if getattr(self.valves, "DEBUG_PRINTS", False):
+            self._debug("delegate_model_lookup_failed", " | ".join(errors))
+        return {}
+
+    async def _get_openwebui_model_config_internal(
+        self, model_id: str
+    ) -> dict[str, Any]:
+        import importlib
+
+        candidates = [
+            ("open_webui.models.models", "Models", "get_model_by_id"),
+            ("open_webui.models.models", "Models", "get_model_by_id_and_user_id"),
+            ("open_webui.models.models", "Models", "get_model"),
+        ]
+        errors: list[str] = []
+        for module_name, obj_name, fn_name in candidates:
+            try:
+                module = importlib.import_module(module_name)
+                obj = getattr(module, obj_name)
+                fn = getattr(obj, fn_name)
+            except Exception as exc:
+                errors.append(
+                    f"{module_name}.{obj_name}.{fn_name}: import {type(exc).__name__}"
+                )
+                continue
+            try:
+                try:
+                    model = await self._maybe_await(fn(model_id))
+                except TypeError:
+                    model = await self._maybe_await(fn(id=model_id))
+                data = self._as_plain_dict(model)
+                if data:
+                    return data
+            except Exception as exc:
+                errors.append(
+                    f"{module_name}.{obj_name}.{fn_name}: {type(exc).__name__}: {truncate_text(str(exc), 200)}"
+                )
+        raise RuntimeError("No internal model lookup succeeded: " + " | ".join(errors))
+
+    async def _get_openwebui_model_config_rest(
+        self, model_id: str, extra_params: dict[str, Any]
+    ) -> dict[str, Any]:
+        base = self._openwebui_base_url(extra_params)
+        if not base:
+            raise RuntimeError(
+                "OWUI_BASE_URL is empty and request.base_url is unavailable"
+            )
+        token = self._rest_resolve_token(extra_params.get("__user__"))
+        oauth = extra_params.get("__oauth_token__")
+        if not token and isinstance(oauth, dict):
+            token = str(oauth.get("access_token") or oauth.get("token") or "").strip()
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        endpoint_templates = [
+            x.strip()
+            for x in str(
+                getattr(self.valves, "OPENWEBUI_AGENT_MODEL_ENDPOINTS", "") or ""
+            ).split(",")
+            if x.strip()
+        ]
+        if not endpoint_templates:
+            endpoint_templates = [
+                "/api/v1/models/model",
+                "/api/models/model",
+                "/api/v1/models/{model_id}",
+            ]
+
+        errors: list[str] = []
+        timeout = float(getattr(self.valves, "OPENWEBUI_AGENT_TIMEOUT_SECONDS", 300.0))
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            for template in endpoint_templates:
+                endpoint = template.replace("{model_id}", model_id)
+                url = base.rstrip("/") + (
+                    endpoint if endpoint.startswith("/") else "/" + endpoint
+                )
+                params = (
+                    {"id": model_id}
+                    if "{model_id}" not in template and endpoint.endswith("/model")
+                    else None
+                )
+                try:
+                    resp = await client.get(url, headers=headers, params=params)
+                    if resp.status_code < 400 and resp.content:
+                        data = resp.json()
+                        if isinstance(data, dict):
+                            # Different OWUI versions wrap model records differently.
+                            for key in ("model", "data", "item"):
+                                if isinstance(data.get(key), dict):
+                                    return data.get(key)
+                            return data
+                    errors.append(
+                        f"{endpoint}: HTTP {resp.status_code}: {truncate_text(resp.text, 300)}"
+                    )
+                except Exception as exc:
+                    errors.append(
+                        f"{endpoint}: {type(exc).__name__}: {truncate_text(str(exc), 200)}"
+                    )
+        raise RuntimeError("No REST model endpoint succeeded: " + " | ".join(errors))
+
+    def _delegate_agent_features(
+        self,
+        *,
+        agent_name: str,
+        source_class: str,
+        model_config: dict[str, Any],
+        metadata: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Merge model features with source-class constraints.
+
+        The important part for plan A is that the delegated request contains
+        feature flags in the same shape OpenWebUI chat commonly uses.
+        """
+        features: dict[str, Any] = {}
+        meta = (
+            model_config.get("meta")
+            if isinstance(model_config.get("meta"), dict)
+            else {}
+        )
+        params = (
+            model_config.get("params")
+            if isinstance(model_config.get("params"), dict)
+            else {}
+        )
+
+        for src in (
+            (
+                metadata.get("features")
+                if isinstance(metadata.get("features"), dict)
+                else {}
+            ),
+            meta.get("features") if isinstance(meta.get("features"), dict) else {},
+            (
+                meta.get("capabilities")
+                if isinstance(meta.get("capabilities"), dict)
+                else {}
+            ),
+            (
+                meta.get("builtinTools")
+                if isinstance(meta.get("builtinTools"), dict)
+                else {}
+            ),
+            (
+                model_config.get("features")
+                if isinstance(model_config.get("features"), dict)
+                else {}
+            ),
+        ):
+            for k, v in (src or {}).items():
+                features[str(k)] = v
+
+        default_feature_ids = []
+        for src in (meta, model_config, params):
+            vals = src.get("defaultFeatureIds") or src.get("default_feature_ids") or []
+            if isinstance(vals, list):
+                default_feature_ids.extend(str(x) for x in vals)
+
+        # Hard source-class boundaries. These should match the specialist model
+        # config, but adding them here prevents accidental cross-tool activation.
+        if agent_name == "kb_agent":
+            features.update(
+                {
+                    "knowledge": True,
+                    "web_search": False,
+                    "image_generation": False,
+                    "code_interpreter": False,
+                }
+            )
+            default_feature_ids = [
+                x for x in default_feature_ids if x not in {"web_search"}
+            ]
+        elif agent_name == "gis_agent":
+            features.update(
+                {
+                    "knowledge": False,
+                    "web_search": False,
+                    "image_generation": False,
+                    "code_interpreter": False,
+                }
+            )
+            default_feature_ids = [
+                x for x in default_feature_ids if x not in {"web_search"}
+            ]
+        elif agent_name == "web_agent":
+            features.update(
+                {
+                    "knowledge": False,
+                    "web_search": True,
+                    "image_generation": False,
+                    "code_interpreter": False,
+                }
+            )
+            if "web_search" not in default_feature_ids:
+                default_feature_ids.append("web_search")
+
+        if default_feature_ids:
+            features["defaultFeatureIds"] = list(dict.fromkeys(default_feature_ids))
+        features["delegated_specialist_agent"] = agent_name
+        features["source_class"] = source_class
+        return features
+
+    def _delegate_agent_tool_ids(
+        self,
+        *,
+        agent_name: str,
+        model_config: dict[str, Any],
+        metadata: dict[str, Any],
+    ) -> list[str]:
+        """Return the delegated model's configured tools/skills when visible.
+
+        OpenWebUI model records often carry toolIds/skillIds in meta. Adding
+        them to the child request makes REST delegation closer to a UI chat.
+        """
+        meta = (
+            model_config.get("meta")
+            if isinstance(model_config.get("meta"), dict)
+            else {}
+        )
+        tool_ids: list[str] = []
+
+        def add_many(values: Any) -> None:
+            if isinstance(values, list):
+                for value in values:
+                    text = str(value or "").strip()
+                    if text and text not in tool_ids:
+                        tool_ids.append(text)
+
+        add_many(model_config.get("toolIds"))
+        add_many(model_config.get("tool_ids"))
+        add_many(meta.get("toolIds"))
+        add_many(meta.get("tool_ids"))
+        add_many(meta.get("skillIds"))
+        add_many(meta.get("skill_ids"))
+
+        # Do not inherit the pipeline model's tools by default; only use the
+        # delegated specialist model's own configured tools/skills. If lookup
+        # failed, leave this empty and let OpenWebUI resolve tools from model id.
+        if agent_name == "web_agent":
+            # web_search may be a feature rather than a tool id; do not invent IDs.
+            pass
+
+        return tool_ids
+
+    async def _openwebui_model_chat_completion(
+        self, payload: dict[str, Any], extra_params: dict[str, Any]
+    ) -> Any:
+        errors: list[str] = []
+        request = extra_params.get("__request__")
+        if request is not None:
+            try:
+                return await self._openwebui_model_chat_completion_internal(
+                    payload, extra_params
+                )
+            except Exception as exc:
+                errors.append(
+                    f"internal: {type(exc).__name__}: {truncate_text(str(exc), 500)}"
+                )
+        try:
+            return await self._openwebui_model_chat_completion_rest(
+                payload, extra_params
+            )
         except Exception as exc:
             errors.append(f"rest: {type(exc).__name__}: {truncate_text(str(exc), 500)}")
-        raise RuntimeError("OpenWebUI model delegate unavailable; " + " | ".join(errors))
+        raise RuntimeError(
+            "OpenWebUI model delegate unavailable; " + " | ".join(errors)
+        )
 
-    async def _openwebui_model_chat_completion_internal(self, payload: dict[str, Any], extra_params: dict[str, Any]) -> Any:
+    async def _openwebui_model_chat_completion_internal(
+        self, payload: dict[str, Any], extra_params: dict[str, Any]
+    ) -> Any:
         request = extra_params.get("__request__")
         user = self._user_obj(extra_params.get("__user__"))
         candidates = [
@@ -719,6 +1297,7 @@ Do not invent URLs, citation numbers, or dates.
             ("open_webui.routers.openai", "chat_completion"),
         ]
         import importlib
+
         errors: list[str] = []
         for module_name, fn_name in candidates:
             try:
@@ -728,12 +1307,20 @@ Do not invent URLs, citation numbers, or dates.
                 errors.append(f"{module_name}.{fn_name}: import {type(exc).__name__}")
                 continue
             try:
-                return await self._call_openwebui_chat_function(fn, request, payload, user)
+                return await self._call_openwebui_chat_function(
+                    fn, request, payload, user
+                )
             except Exception as exc:
-                errors.append(f"{module_name}.{fn_name}: {type(exc).__name__}: {truncate_text(str(exc), 300)}")
-        raise RuntimeError("No internal OpenWebUI chat executor succeeded: " + " | ".join(errors))
+                errors.append(
+                    f"{module_name}.{fn_name}: {type(exc).__name__}: {truncate_text(str(exc), 300)}"
+                )
+        raise RuntimeError(
+            "No internal OpenWebUI chat executor succeeded: " + " | ".join(errors)
+        )
 
-    async def _call_openwebui_chat_function(self, fn, request: Any, payload: dict[str, Any], user: Any) -> Any:
+    async def _call_openwebui_chat_function(
+        self, fn, request: Any, payload: dict[str, Any], user: Any
+    ) -> Any:
         sig = None
         try:
             sig = inspect.signature(fn)
@@ -770,10 +1357,14 @@ Do not invent URLs, citation numbers, or dates.
         except TypeError:
             return await self._maybe_await(fn(payload))
 
-    async def _openwebui_model_chat_completion_rest(self, payload: dict[str, Any], extra_params: dict[str, Any]) -> Any:
+    async def _openwebui_model_chat_completion_rest(
+        self, payload: dict[str, Any], extra_params: dict[str, Any]
+    ) -> Any:
         base = self._openwebui_base_url(extra_params)
         if not base:
-            raise RuntimeError("OWUI_BASE_URL is empty and request.base_url is unavailable")
+            raise RuntimeError(
+                "OWUI_BASE_URL is empty and request.base_url is unavailable"
+            )
         token = self._rest_resolve_token(extra_params.get("__user__"))
         oauth = extra_params.get("__oauth_token__")
         if not token and isinstance(oauth, dict):
@@ -783,22 +1374,32 @@ Do not invent URLs, citation numbers, or dates.
             headers["Authorization"] = f"Bearer {token}"
         endpoints = [
             x.strip()
-            for x in str(getattr(self.valves, "OPENWEBUI_AGENT_CHAT_ENDPOINTS", "") or "").split(",")
+            for x in str(
+                getattr(self.valves, "OPENWEBUI_AGENT_CHAT_ENDPOINTS", "") or ""
+            ).split(",")
             if x.strip()
         ] or ["/api/chat/completions"]
         errors: list[str] = []
         timeout = float(getattr(self.valves, "OPENWEBUI_AGENT_TIMEOUT_SECONDS", 300.0))
         async with httpx.AsyncClient(timeout=timeout) as client:
             for endpoint in endpoints:
-                url = base.rstrip("/") + (endpoint if endpoint.startswith("/") else "/" + endpoint)
+                url = base.rstrip("/") + (
+                    endpoint if endpoint.startswith("/") else "/" + endpoint
+                )
                 try:
                     resp = await client.post(url, headers=headers, json=payload)
                     if resp.status_code < 400:
                         return resp.json() if resp.content else {}
-                    errors.append(f"{endpoint}: HTTP {resp.status_code}: {truncate_text(resp.text, 500)}")
+                    errors.append(
+                        f"{endpoint}: HTTP {resp.status_code}: {truncate_text(resp.text, 500)}"
+                    )
                 except Exception as exc:
-                    errors.append(f"{endpoint}: {type(exc).__name__}: {truncate_text(str(exc), 300)}")
-        raise RuntimeError("No REST OpenWebUI chat endpoint succeeded: " + " | ".join(errors))
+                    errors.append(
+                        f"{endpoint}: {type(exc).__name__}: {truncate_text(str(exc), 300)}"
+                    )
+        raise RuntimeError(
+            "No REST OpenWebUI chat endpoint succeeded: " + " | ".join(errors)
+        )
 
     def _openwebui_base_url(self, extra_params: dict[str, Any]) -> str:
         configured = str(getattr(self.valves, "OWUI_BASE_URL", "") or "").strip()
@@ -836,7 +1437,11 @@ Do not invent URLs, citation numbers, or dates.
         messages = raw.get("messages") or []
         if isinstance(messages, list):
             for msg in reversed(messages):
-                if isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("content"):
+                if (
+                    isinstance(msg, dict)
+                    and msg.get("role") == "assistant"
+                    and msg.get("content")
+                ):
                     return str(msg.get("content") or "")
         return ""
 
@@ -860,7 +1465,9 @@ Do not invent URLs, citation numbers, or dates.
                 src["evidence_class"] = source_class
                 bucket.append(src)
 
-    def _walk_real_source_containers(self, obj: Any, out: list[dict[str, Any]], depth: int = 0) -> None:
+    def _walk_real_source_containers(
+        self, obj: Any, out: list[dict[str, Any]], depth: int = 0
+    ) -> None:
         if depth > 8:
             return
         if isinstance(obj, list):
@@ -870,7 +1477,13 @@ Do not invent URLs, citation numbers, or dates.
         if not isinstance(obj, dict):
             return
         source_container_keys = {
-            "sources", "citations", "documents", "references", "source_documents", "context", "retrieved_documents",
+            "sources",
+            "citations",
+            "documents",
+            "references",
+            "source_documents",
+            "context",
+            "retrieved_documents",
         }
         for key, value in obj.items():
             lk = str(key).lower()
@@ -901,7 +1514,9 @@ Do not invent URLs, citation numbers, or dates.
         expected_output: str,
         result_text: str,
     ) -> dict[str, Any]:
-        max_chars = int(getattr(self.valves, "SPECIALIST_PACKET_RESULT_MAX_CHARS", 12000))
+        max_chars = int(
+            getattr(self.valves, "SPECIALIST_PACKET_RESULT_MAX_CHARS", 12000)
+        )
         status = "completed"
         lower = str(result_text or "").lower()
         if any(x in lower for x in ("error", "ошиб", "failed", "runtimeerror")):
@@ -929,7 +1544,9 @@ Do not invent URLs, citation numbers, or dates.
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         picked: list[str] = []
         for ln in lines:
-            if ln.startswith("#") or re.match(r"^(\d+\.|[-*]\s+|[A-ZА-ЯЁ][^|]{0,80}:)", ln):
+            if ln.startswith("#") or re.match(
+                r"^(\d+\.|[-*]\s+|[A-ZА-ЯЁ][^|]{0,80}:)", ln
+            ):
                 picked.append(re.sub(r"\s+", " ", ln))
             if len(" / ".join(picked)) >= limit:
                 break
@@ -947,14 +1564,32 @@ Do not invent URLs, citation numbers, or dates.
         prepared_sources: list[dict[str, Any]],
         extra_params: dict[str, Any],
     ) -> list[dict[str, str]]:
-        max_packet_chars = int(getattr(self.valves, "FINAL_SYNTHESIS_PACKET_MAX_CHARS", 32000))
-        max_history_chars = int(getattr(self.valves, "FINAL_SYNTHESIS_HISTORY_MAX_CHARS", 7000))
-        packet_text = truncate_text(json.dumps(specialist_packets or [], ensure_ascii=False, indent=2), max_packet_chars)
-        history_text = self._format_conversation_excerpt(conversation_messages, max_history_chars // 2)
-        user_history_text = self._format_dialogue_items(self._get_user_history_dialogue(extra_params), max_history_chars // 2)
-        agents_history_text = self._format_dialogue_items(self._get_agents_history_dialogue(extra_params), max_history_chars)
+        max_packet_chars = int(
+            getattr(self.valves, "FINAL_SYNTHESIS_PACKET_MAX_CHARS", 32000)
+        )
+        max_history_chars = int(
+            getattr(self.valves, "FINAL_SYNTHESIS_HISTORY_MAX_CHARS", 7000)
+        )
+        packet_text = truncate_text(
+            json.dumps(specialist_packets or [], ensure_ascii=False, indent=2),
+            max_packet_chars,
+        )
+        history_text = self._format_conversation_excerpt(
+            conversation_messages, max_history_chars // 2
+        )
+        user_history_text = self._format_dialogue_items(
+            self._get_user_history_dialogue(extra_params), max_history_chars // 2
+        )
+        agents_history_text = self._format_dialogue_items(
+            self._get_agents_history_dialogue(extra_params), max_history_chars
+        )
+        main_result_text = ""
+        if isinstance(main_result, dict):
+            main_result_text = str(main_result.get("content") or "").strip()
 
-        available_classes = sorted({str(s.get("evidence_class") or "OTHER") for s in prepared_sources})
+        available_classes = sorted(
+            {str(s.get("evidence_class") or "OTHER") for s in prepared_sources}
+        )
         source_hint = ""
         if prepared_sources:
             source_hint = (
@@ -989,14 +1624,23 @@ Final review rules:
             f"Conversation excerpt:\n{history_text}\n\n"
             f"Previous user history:\n{user_history_text or 'None'}\n\n"
             f"Agents history:\n{agents_history_text or 'None'}\n\n"
+            f"Main router direct result, if any:\n{main_result_text or 'None'}\n\n"
             f"Specialist result packets:\n{packet_text}\n"
             f"\nAvailable citation evidence classes: {', '.join(available_classes) if available_classes else 'none'}"
             f"{source_hint}\n\n"
             "Write the final integrated report now."
         )
-        return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        return [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
 
-    def _fallback_synthesis_from_packets(self, user_query: str, specialist_packets: list[dict[str, Any]], prepared_sources: list[dict[str, Any]]) -> str:
+    def _fallback_synthesis_from_packets(
+        self,
+        user_query: str,
+        specialist_packets: list[dict[str, Any]],
+        prepared_sources: list[dict[str, Any]],
+    ) -> str:
         lines = ["# Интегрированная сводка по результатам агентов", ""]
         if not specialist_packets:
             lines.append("No data available for specialist results.")
@@ -1007,8 +1651,16 @@ Final review rules:
             agent = str(packet.get("agent") or "specialist")
             source_class = str(packet.get("source_class") or "")
             status = str(packet.get("status") or "unknown")
-            summary = str(packet.get("summary") or packet.get("result_excerpt") or "No summary available.").strip()
-            lines.append(f"## {agent}" + (f" [{source_class}]" if source_class else "") + f" — {status}")
+            summary = str(
+                packet.get("summary")
+                or packet.get("result_excerpt")
+                or "No summary available."
+            ).strip()
+            lines.append(
+                f"## {agent}"
+                + (f" [{source_class}]" if source_class else "")
+                + f" — {status}"
+            )
             lines.append("")
             lines.append(truncate_text(summary, 1800))
             lines.append("")
@@ -1018,7 +1670,9 @@ Final review rules:
     # Citations / source normalization
     # ------------------------------------------------------------------
 
-    def _normalize_source(self, item: dict[str, Any], tool_name: str, query: str) -> Optional[dict[str, str]]:
+    def _normalize_source(
+        self, item: dict[str, Any], tool_name: str, query: str
+    ) -> Optional[dict[str, str]]:
         meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
 
         def first(*keys):
@@ -1029,15 +1683,34 @@ Final review rules:
                     return str(meta.get(k))
             return ""
 
-        title = first("title", "name", "source", "filename", "file_name", "document_name", "document", "collection_name")
+        title = first(
+            "title",
+            "name",
+            "source",
+            "filename",
+            "file_name",
+            "document_name",
+            "document",
+            "collection_name",
+        )
         url = first("url", "link", "href", "source_url")
-        snippet = first("content", "text", "snippet", "description", "page_content", "document")
+        snippet = first(
+            "content", "text", "snippet", "description", "page_content", "document"
+        )
         sid = first("id", "file_id", "document_id", "knowledge_id")
         if not title:
             title = url or sid or tool_name
-        return {"tool": tool_name, "title": truncate_text(title, 180), "url": url, "snippet": truncate_text(snippet, 1200), "query": query}
+        return {
+            "tool": tool_name,
+            "title": truncate_text(title, 180),
+            "url": url,
+            "snippet": truncate_text(snippet, 1200),
+            "query": query,
+        }
 
-    def _prepare_sources(self, sources: list[dict[str, Any]], query: str = "") -> list[dict[str, Any]]:
+    def _prepare_sources(
+        self, sources: list[dict[str, Any]], query: str = ""
+    ) -> list[dict[str, Any]]:
         cleaned = []
         for src in sources or []:
             snippet = re.sub(r"\s+", " ", str(src.get("snippet") or "")).strip()
@@ -1068,7 +1741,9 @@ Final review rules:
                 break
         return out
 
-    def _inject_citation_context(self, messages: list[dict[str, Any]], sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _inject_citation_context(
+        self, messages: list[dict[str, Any]], sources: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         if not sources:
             return messages
         lines = [
@@ -1082,8 +1757,13 @@ Final review rules:
             lines.append(line)
         return [*messages, {"role": "user", "content": "\n".join(lines)}]
 
-    async def _emit_openwebui_citations(self, emitter, sources: list[dict[str, Any]]) -> None:
-        if not getattr(self.valves, "EMIT_OPENWEBUI_CITATION_EVENTS", True) or not emitter:
+    async def _emit_openwebui_citations(
+        self, emitter, sources: list[dict[str, Any]]
+    ) -> None:
+        if (
+            not getattr(self.valves, "EMIT_OPENWEBUI_CITATION_EVENTS", True)
+            or not emitter
+        ):
             return
         for s in sources:
             try:
@@ -1091,14 +1771,25 @@ Final review rules:
                 title = f"[{cls}] {s.get('title') or 'Source'}"
                 url = s.get("url") or ""
                 snippet = s.get("snippet") or title
-                await emitter({
-                    "type": "citation",
-                    "data": {
-                        "document": [snippet],
-                        "metadata": [{"source": title, "url": url, "ref_id": s.get("ref_id"), "evidence_class": cls}],
-                        "source": ({"name": title, "url": url} if url else {"name": title}),
-                    },
-                })
+                await emitter(
+                    {
+                        "type": "citation",
+                        "data": {
+                            "document": [snippet],
+                            "metadata": [
+                                {
+                                    "source": title,
+                                    "url": url,
+                                    "ref_id": s.get("ref_id"),
+                                    "evidence_class": cls,
+                                }
+                            ],
+                            "source": (
+                                {"name": title, "url": url} if url else {"name": title}
+                            ),
+                        },
+                    }
+                )
             except Exception as exc:
                 self._debug("citation_event_failed", f"{type(exc).__name__}: {exc}")
 
@@ -1106,7 +1797,13 @@ Final review rules:
     # OpenAI-compatible router/final calls
     # ------------------------------------------------------------------
 
-    async def _external_chat_completion(self, messages: list[dict[str, Any]], tools_param: list[dict[str, Any]], use_tools: bool, max_tokens: int) -> dict[str, Any]:
+    async def _external_chat_completion(
+        self,
+        messages: list[dict[str, Any]],
+        tools_param: list[dict[str, Any]],
+        use_tools: bool,
+        max_tokens: int,
+    ) -> dict[str, Any]:
         url = self.valves.LLM_BASE_URL.rstrip("/") + "/chat/completions"
         headers = {"Content-Type": "application/json"}
         if self.valves.LLM_API_KEY:
@@ -1125,10 +1822,14 @@ Final review rules:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code >= 400:
-                raise RuntimeError(f"LLM HTTP {resp.status_code}: {truncate_text(resp.text, 1200)}")
+                raise RuntimeError(
+                    f"LLM HTTP {resp.status_code}: {truncate_text(resp.text, 1200)}"
+                )
             return resp.json()
 
-    async def _final_without_tools(self, messages: list[dict[str, Any]], synthesis: bool = False) -> str:
+    async def _final_without_tools(
+        self, messages: list[dict[str, Any]], synthesis: bool = False
+    ) -> str:
         response = await self._external_chat_completion(
             messages=messages,
             tools_param=[],
@@ -1138,7 +1839,9 @@ Final review rules:
         msg = self._first_message_from_completion(response)
         return str(msg.get("content") or "").strip()
 
-    async def _final_without_tools_stream(self, messages: list[dict[str, Any]], synthesis: bool = False):
+    async def _final_without_tools_stream(
+        self, messages: list[dict[str, Any]], synthesis: bool = False
+    ):
         # Keep a non-streaming implementation for reliability; the caller can still yield the final text.
         yield await self._final_without_tools(messages, synthesis=synthesis)
 
@@ -1146,32 +1849,104 @@ Final review rules:
     # Helpers
     # ------------------------------------------------------------------
 
-    def _build_messages_for_agent(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _build_messages_for_agent(
+        self, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         return self._strip_tool_messages(messages or [])
 
-    def _strip_tool_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        out = []
+    def _strip_tool_messages(
+        self, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Return only plain OpenAI-compatible conversation history.
+
+        OpenWebUI stores rich message objects in chat history (id, parentId,
+        childrenIds, statusHistory, output, timestamps, model info, etc.).
+        Those fields are useful for the UI but many OpenAI-compatible model
+        servers reject them with HTTP 400. The first turn has no assistant
+        history, so it can work; the second turn includes the previous rich
+        assistant message and can fail unless we sanitize it here.
+        """
+        out: list[dict[str, Any]] = []
         for m in messages or []:
             if not isinstance(m, dict):
                 continue
-            if m.get("role") in {"tool", "function"}:
+            role = str(m.get("role") or "").strip()
+            if role in {"tool", "function"}:
                 continue
-            clean = {k: v for k, v in m.items() if k not in {"tool_calls", "function_call"}}
+            if role not in {"system", "user", "assistant"}:
+                continue
+
+            clean: dict[str, Any] = {
+                "role": role,
+                "content": self._message_content_to_text(m.get("content")),
+            }
+            name = m.get("name")
+            if isinstance(name, str) and name.strip():
+                clean["name"] = name.strip()
             out.append(clean)
         return out
 
-    def _normalize_messages_for_provider(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        out = []
+    def _normalize_messages_for_provider(
+        self, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Normalize messages before sending them to OpenAI-compatible APIs.
+
+        This is intentionally strict: only provider-supported fields are kept.
+        It still preserves assistant tool_calls and tool_call_id for the live
+        router loop, while dropping OpenWebUI UI/history metadata.
+        """
+        out: list[dict[str, Any]] = []
         for m in messages or []:
             if not isinstance(m, dict):
                 continue
-            clean = dict(m)
-            if clean.get("content") is None:
-                clean["content"] = ""
+            role = str(m.get("role") or "").strip()
+            if role not in {"system", "user", "assistant", "tool"}:
+                continue
+
+            clean: dict[str, Any] = {
+                "role": role,
+                "content": self._message_content_to_text(m.get("content")),
+            }
+            name = m.get("name")
+            if isinstance(name, str) and name.strip():
+                clean["name"] = name.strip()
+            if role == "assistant" and isinstance(m.get("tool_calls"), list):
+                clean["tool_calls"] = m.get("tool_calls")
+            if role == "tool" and m.get("tool_call_id"):
+                clean["tool_call_id"] = str(m.get("tool_call_id"))
             out.append(clean)
         return out
 
-    def _build_openai_tools_param(self, tools_dict: dict[str, Any]) -> list[dict[str, Any]]:
+    def _message_content_to_text(self, content: Any) -> str:
+        """Convert OpenWebUI/OpenAI multimodal content into safe text."""
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if isinstance(item, dict):
+                    if item.get("text") is not None:
+                        parts.append(str(item.get("text") or ""))
+                    elif item.get("content") is not None:
+                        parts.append(self._message_content_to_text(item.get("content")))
+                    else:
+                        try:
+                            parts.append(json.dumps(item, ensure_ascii=False, default=str))
+                        except Exception:
+                            parts.append(str(item))
+                else:
+                    parts.append(str(item))
+            return "\n".join(part for part in parts if part)
+        try:
+            return json.dumps(content, ensure_ascii=False, default=str)
+        except Exception:
+            return str(content)
+
+    def _build_openai_tools_param(
+        self, tools_dict: dict[str, Any]
+    ) -> list[dict[str, Any]]:
         out = []
         seen_names = set()
         for name, tool in (tools_dict or {}).items():
@@ -1183,7 +1958,16 @@ Final review rules:
             if exposed_name in seen_names:
                 continue
             seen_names.add(exposed_name)
-            out.append({"type": "function", "function": {"name": exposed_name, "description": str(spec.get("description") or name), "parameters": params}})
+            out.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": exposed_name,
+                        "description": str(spec.get("description") or name),
+                        "parameters": params,
+                    },
+                }
+            )
         return out
 
     def _build_tool_aliases(self, tools_dict: dict[str, Any]) -> dict[str, str]:
@@ -1195,7 +1979,9 @@ Final review rules:
                 aliases[str(spec.get("name"))] = str(key)
         return aliases
 
-    def _first_message_from_completion(self, response: dict[str, Any]) -> dict[str, Any]:
+    def _first_message_from_completion(
+        self, response: dict[str, Any]
+    ) -> dict[str, Any]:
         choices = response.get("choices") or []
         if not choices:
             return {}
@@ -1226,7 +2012,9 @@ Final review rules:
                     return {}
         return args if isinstance(args, dict) else {}
 
-    async def _call_function_with_supported_args(self, fn, args: dict[str, Any], extra_params: dict[str, Any]) -> Any:
+    async def _call_function_with_supported_args(
+        self, fn, args: dict[str, Any], extra_params: dict[str, Any]
+    ) -> Any:
         sig = None
         try:
             sig = inspect.signature(fn)
@@ -1268,11 +2056,68 @@ Final review rules:
 
     def _explicit_specialist_scope(self, query: str) -> Optional[str]:
         q = (query or "").lower()
-        only_markers = ["только", "исключительно", "лишь", "only", "just", "只", "仅", "只用", "仅使用"]
+        only_markers = [
+            "только",
+            "исключительно",
+            "лишь",
+            "only",
+            "just",
+            "只",
+            "仅",
+            "只用",
+            "仅使用",
+        ]
         has_only = any(x in q for x in only_markers)
-        has_kb = any(x in q for x in ["баз", "бз", "knowledge", "kb", "фонд", "документ", "заявк", "заявка", "知识库", "文档", "资料库"])
-        has_gis = any(x in q for x in ["gis", "гис", "arcgis", "карта", "слой", "слои", "координат", "data cube", "study card", "地图", "图层", "空间", "坐标"])
-        has_web = any(x in q for x in ["web", "internet", "интернет", "веб", "google", "сайт", "сети", "онлайн", "в интернете", "网上", "网络"])
+        has_kb = any(
+            x in q
+            for x in [
+                "баз",
+                "бз",
+                "knowledge",
+                "kb",
+                "фонд",
+                "документ",
+                "заявк",
+                "заявка",
+                "知识库",
+                "文档",
+                "资料库",
+            ]
+        )
+        has_gis = any(
+            x in q
+            for x in [
+                "gis",
+                "гис",
+                "arcgis",
+                "карта",
+                "слой",
+                "слои",
+                "координат",
+                "data cube",
+                "study card",
+                "地图",
+                "图层",
+                "空间",
+                "坐标",
+            ]
+        )
+        has_web = any(
+            x in q
+            for x in [
+                "web",
+                "internet",
+                "интернет",
+                "веб",
+                "google",
+                "сайт",
+                "сети",
+                "онлайн",
+                "в интернете",
+                "网上",
+                "网络",
+            ]
+        )
         # Only lock to a scope when the user explicitly asks for only one source class.
         if has_only and has_kb and not has_gis and not has_web:
             return "kb"
@@ -1294,7 +2139,9 @@ Final review rules:
                 return str(args.get(k) or "")
         return ""
 
-    def _format_conversation_excerpt(self, messages: list[dict[str, Any]], max_chars: int) -> str:
+    def _format_conversation_excerpt(
+        self, messages: list[dict[str, Any]], max_chars: int
+    ) -> str:
         lines = []
         total = 0
         for m in reversed(messages or []):
@@ -1314,7 +2161,12 @@ Final review rules:
         if self.valves.OWUI_SERVICE_TOKEN:
             return str(self.valves.OWUI_SERVICE_TOKEN).strip()
         if isinstance(user, dict):
-            return str(user.get("token") or user.get("api_key") or user.get("access_token") or "").strip()
+            return str(
+                user.get("token")
+                or user.get("api_key")
+                or user.get("access_token")
+                or ""
+            ).strip()
         return ""
 
     def _user_obj(self, user: Optional[dict[str, Any]]) -> Any:
@@ -1322,31 +2174,63 @@ Final review rules:
             return user
         try:
             from open_webui.models.users import UserModel
+
             return UserModel(**user)
         except Exception:
             return user
 
     def _ui_verbose(self) -> bool:
-        return str(getattr(self.valves, "UI_STATUS_MODE", "compact") or "compact").lower() == "verbose"
+        return (
+            str(getattr(self.valves, "UI_STATUS_MODE", "compact") or "compact").lower()
+            == "verbose"
+        )
 
     async def _emit(self, emitter, description: str, done: bool = False) -> None:
         if not emitter:
             return
         try:
-            await emitter({"type": "status", "data": {"description": description, "done": done}})
+            await emitter(
+                {"type": "status", "data": {"description": description, "done": done}}
+            )
         except Exception:
             pass
 
-    async def _emit_agent_handoff(self, emitter, *, interaction_id: int, agent_name: str, task: str, constraints: str = "", expected_output: str = "") -> None:
-        task_text = truncate_text(task, int(getattr(self.valves, "UI_AGENT_TASK_MAX_CHARS", 320)))
-        parts = [f"📨 #{interaction_id} main_agent → {agent_name}", f"task: {task_text}"]
+    async def _emit_agent_handoff(
+        self,
+        emitter,
+        *,
+        interaction_id: int,
+        agent_name: str,
+        task: str,
+        constraints: str = "",
+        expected_output: str = "",
+    ) -> None:
+        task_text = truncate_text(
+            task, int(getattr(self.valves, "UI_AGENT_TASK_MAX_CHARS", 320))
+        )
+        parts = [
+            f"📨 #{interaction_id} main_agent → {agent_name}",
+            f"task: {task_text}",
+        ]
         if constraints:
-            parts.append("constraints: " + truncate_text(constraints, int(getattr(self.valves, "UI_AGENT_CONSTRAINTS_MAX_CHARS", 180))))
+            parts.append(
+                "constraints: "
+                + truncate_text(
+                    constraints,
+                    int(getattr(self.valves, "UI_AGENT_CONSTRAINTS_MAX_CHARS", 180)),
+                )
+            )
         await self._emit(emitter, " | ".join(parts), done=False)
 
-    async def _emit_agent_return(self, emitter, *, interaction_id: int, agent_name: str, result_text: str) -> None:
+    async def _emit_agent_return(
+        self, emitter, *, interaction_id: int, agent_name: str, result_text: str
+    ) -> None:
         summary = self._summarize_agent_result_for_ui(result_text)
-        await self._emit(emitter, f"📤 #{interaction_id} {agent_name} → main_agent | result: {summary}", done=False)
+        await self._emit(
+            emitter,
+            f"📤 #{interaction_id} {agent_name} → main_agent | result: {summary}",
+            done=False,
+        )
 
     def _summarize_agent_result_for_ui(self, text: str) -> str:
         raw = str(text or "").strip()
@@ -1356,7 +2240,9 @@ Final review rules:
         lines = [line for line in lines if line]
         selected: list[str] = []
         for line in lines:
-            if line.startswith("#") or line.lower().startswith(("вывод", "итог", "summary", "result", "conclusion")):
+            if line.startswith("#") or line.lower().startswith(
+                ("вывод", "итог", "summary", "result", "conclusion")
+            ):
                 selected.append(line.lstrip("# ").strip())
             if len(selected) >= 3:
                 break
@@ -1367,7 +2253,10 @@ Final review rules:
                 selected.append(line)
                 if len(selected) >= 2:
                     break
-        return truncate_text(" / ".join(selected) if selected else raw, int(getattr(self.valves, "UI_AGENT_RESULT_MAX_CHARS", 520)))
+        return truncate_text(
+            " / ".join(selected) if selected else raw,
+            int(getattr(self.valves, "UI_AGENT_RESULT_MAX_CHARS", 520)),
+        )
 
     def _next_agent_interaction_id(self, extra_params: dict[str, Any]) -> int:
         value = int(extra_params.get("__agent_interaction_counter__") or 0) + 1
