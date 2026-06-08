@@ -1,12 +1,14 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.6.0-clean-multiagent
+version: 0.6.2-main-orchestrated-specialists
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
 
 Design:
-- Main agent only sees 3 specialist tools: kb_agent, gis_agent, web_agent.
+- Main agent sees 3 specialist tools: kb_agent, gis_agent, web_agent.
+- Main agent always remains the router/orchestrator; explicit scopes only limit which specialist tools it can call.
+- Specialists receive the original user request so they keep their own plan/search/analyze loop.
 - Underlying OpenWebUI/native helper tools are retained, but exposed only inside specialists.
 - KB agent uses the user-provided geology analyst prompt.
 - No legacy single-agent prompt block.
@@ -28,7 +30,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 
-VERSION = "0.6.0-clean-multiagent"
+VERSION = "0.6.2-main-orchestrated-specialists"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -52,7 +54,6 @@ class Pipe:
         MAIN_MAX_ITERATIONS: int = Field(default=6)
         SPECIALIST_MAX_ITERATIONS: int = Field(default=8)
         STREAM_FINAL_ANSWER: bool = Field(default=True)
-
         AVAILABLE_TOOL_IDS: str = Field(
             default="",
             description="Optional comma-separated regular tool IDs. Empty = use metadata['tool_ids'].",
@@ -145,6 +146,7 @@ class Pipe:
                 else ((__files__ or body.get("files", [])) if isinstance(body, dict) else (__files__ or []))
             ),
             "__tool_sources__": [],
+            "__latest_user_query__": query,
         }
 
         underlying_tools = await self._load_underlying_tools(
@@ -159,11 +161,16 @@ class Pipe:
         extra_params["__tool_aliases__"] = self._build_tool_aliases(underlying_tools)
 
         specialist_scope = self._explicit_specialist_scope(query)
+
+        # Main agent is always used. Explicit scopes only restrict the visible
+        # specialist set (for example KB-only -> main agent sees kb_agent only).
+        # The selected specialist still receives the original user request and
+        # keeps its own discovery/search/query/analyze loop.
         specialist_tools = self._make_specialist_agent_tools(underlying_tools, extra_params, specialist_scope)
 
         await self._emit(
             __event_emitter__,
-            f"🧠 Main agent + specialists ready: {', '.join(sorted(specialist_tools))}; underlying tools retained: {len(underlying_tools)}",
+            f"🧠 Main agent routing to specialist set: {', '.join(sorted(specialist_tools))}; underlying tools retained: {len(underlying_tools)}",
             done=False,
         )
 
@@ -230,22 +237,18 @@ You have exactly three specialist tools:
 - web_agent: public web/current/broad external information.
 
 Core rules:
-1. Enforce the user's source restrictions strictly.
-2. If the user says only knowledge bases / только базами знаний / только БЗ / 只用知识库, call kb_agent only.
-3. Never call GIS unless the user explicitly asks for GIS, maps, coordinates, layers, spatial analysis, Data Cube, modeling, or study cards.
-4. Never call web if the user forbids web or asks to use knowledge bases only.
-5. Use web_agent only for public/current/broad external information or when KB evidence is insufficient and web is allowed.
-6. For application/submission comparison tasks, call kb_agent with a two-phase instruction: first extract application/submission facts; then verify each fact against fund/archive materials.
-7. Do not mix objects. Treat filenames and source metadata as evidence boundaries.
-8. Final answers must be concise, technical, and source-cited.
-9. If a field is not verified by the requested source class, say "No data available for [X]" or "Not verified by available sources".
-10. Do not invent citations or facts.
-
-For comparison tasks, the final answer should separate source classes when possible:
-- application/submission evidence;
-- project/license evidence;
-- fund/archive evidence;
-- gaps or contradictions.
+1. You are always the router/orchestrator. Never use underlying KB/GIS/Web tools directly; call the appropriate specialist agent.
+2. Enforce the user's source restrictions strictly.
+3. If the user says only knowledge bases / только базами знаний / только БЗ / 只用知识库, call kb_agent only.
+4. Never call GIS unless the user explicitly asks for GIS, maps, coordinates, layers, spatial analysis, Data Cube, modeling, or study cards.
+5. Never call web if the user forbids web or asks to use knowledge bases only.
+6. Use web_agent only for public/current/broad external information or when KB evidence is insufficient and web is allowed.
+7. For KB tasks, do not rewrite the task into a rigid workflow and do not solve the KB task yourself. Call kb_agent with the user's original request as the primary task and put only source restrictions in constraints. Let kb_agent perform its own discovery → search_knowledge_files → query_knowledge_files → analysis loop.
+8. If only one specialist is available because of an explicit scope, call that specialist once first. After it returns, preserve its evidence and citations; only lightly organize the final answer. Do not reinterpret unsupported facts.
+9. Do not mix objects. Treat filenames and source metadata as evidence boundaries.
+10. Final answers must be concise, technical, and source-cited.
+11. If a field is not verified by the requested source class, say "No data available for [X]" or "Not verified by available sources".
+12. Do not invent citations or facts.
 """.strip()
         )
 
@@ -413,15 +416,33 @@ If no reliable source is found, say "No data available for [X]".
 
         return tools
 
+    def _prompt_for_specialist(self, scope: str) -> str:
+        if scope == "kb":
+            return self._kb_agent_prompt()
+        if scope == "gis":
+            return self._gis_agent_prompt()
+        if scope == "web":
+            return self._web_agent_prompt()
+        return self._main_agent_prompt()
+
+    def _underlying_tools_for_specialist(self, underlying_tools: dict[str, Any], scope: str) -> dict[str, Any]:
+        if scope == "kb":
+            return {k: v for k, v in underlying_tools.items() if self._is_kb_tool_name(k, v)}
+        if scope == "gis":
+            return {k: v for k, v in underlying_tools.items() if self._is_gis_tool_name(k)}
+        if scope == "web":
+            return {k: v for k, v in underlying_tools.items() if self._is_web_tool_name(k)}
+        return dict(underlying_tools)
+
     def _make_specialist_agent_tools(
         self,
         underlying_tools: dict[str, Any],
         extra_params: dict[str, Any],
         scope: Optional[str] = None,
     ) -> dict[str, Any]:
-        kb_tools = {k: v for k, v in underlying_tools.items() if self._is_kb_tool_name(k, v)}
-        gis_tools = {k: v for k, v in underlying_tools.items() if self._is_gis_tool_name(k)}
-        web_tools = {k: v for k, v in underlying_tools.items() if self._is_web_tool_name(k)}
+        kb_tools = self._underlying_tools_for_specialist(underlying_tools, "kb")
+        gis_tools = self._underlying_tools_for_specialist(underlying_tools, "gis")
+        web_tools = self._underlying_tools_for_specialist(underlying_tools, "web")
 
         async def kb_agent(task: str, constraints: str = "", expected_output: str = "") -> str:
             return await self._run_specialist_agent(
@@ -464,9 +485,9 @@ If no reliable source is found, say "No data available for [X]".
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "task": {"type": "string", "description": "Specialist task to complete."},
-                            "constraints": {"type": "string", "description": "Source/tool/output constraints."},
-                            "expected_output": {"type": "string", "description": "Expected output shape."},
+                            "task": {"type": "string", "description": "Specialist task to complete. For KB-only tasks, pass the user's original request as-is whenever possible; do not decompose it into a rigid workflow."},
+                            "constraints": {"type": "string", "description": "Source/tool/output constraints only. Do not put the whole plan here."},
+                            "expected_output": {"type": "string", "description": "Expected output shape. Keep brief; the specialist will decide its own search/analyze steps."},
                         },
                         "required": ["task"],
                     },
@@ -477,7 +498,7 @@ If no reliable source is found, say "No data available for [X]".
         all_agents = {
             "kb_agent": agent_tool(
                 "kb_agent",
-                "Use only knowledge-base/document tools. Best for documents, applications/submissions, fund/archive materials, definitions from reference literature, and cited KB evidence.",
+                "Use only knowledge-base/document tools. Pass the original user request and source constraints; kb_agent plans and runs its own discovery/search/query/analyze loop.",
                 kb_agent,
             ),
             "gis_agent": agent_tool(
@@ -508,10 +529,14 @@ If no reliable source is found, say "No data available for [X]".
     ) -> str:
         event_emitter = extra_params.get("__event_emitter__")
         await self._emit(event_emitter, f"🤖 Running {agent_name} with {len(tools_dict)} tool(s)", done=False)
+        original_request = str(extra_params.get("__latest_user_query__") or "").strip()
         user_content = (
-            f"Task:\n{task}\n\n"
+            f"Original user request (authoritative):\n{original_request or task}\n\n"
+            f"Router note / specialist task:\n{task}\n\n"
             f"Constraints:\n{constraints or 'None'}\n\n"
-            f"Expected output:\n{expected_output or 'Complete the task with cited evidence.'}"
+            f"Expected output:\n{expected_output or 'Complete the task with cited evidence.'}\n\n"
+            "Use the original user request as the primary task. The router note is only guidance; "
+            "do not let it replace your own specialist planning, discovery, search, query, analysis, and final answer."
         )
         result = await self._run_tool_loop(
             agent_name=agent_name,
