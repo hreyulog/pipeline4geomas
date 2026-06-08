@@ -13,8 +13,10 @@ The repository keeps only the current canonical pipeline files in the working tr
 |   `-- owui_deep_research_langgraph_pipeline.py
 `-- native_pipeline/
     |-- owui_native_deep_research_pipe.py
-    `-- dynamic_tool/
-        `-- owui_native_deep_research_pipe.py
+    |-- dynamic_tool/
+    |   `-- owui_native_deep_research_pipe.py
+    `-- multiagent/
+        `-- owui_native_deep_research_multiagent.py
 ```
 
 ## Current Files
@@ -26,7 +28,10 @@ The repository keeps only the current canonical pipeline files in the working tr
   Native Open WebUI Pipe implementation using built-in Open WebUI pipe/function behavior. Current version: `0.0.6-native-followup-routing`.
 
 - `native_pipeline/dynamic_tool/owui_native_deep_research_pipe.py`  
-  Native Open WebUI Pipe implementation with a dynamic tool loop, Open WebUI tool discovery, MCP/GIS integration, and REST-agent fallback behavior. Current version: `0.3.3-rest-agents-as-native-tools`.
+  Native Open WebUI Pipe implementation with a dynamic tool loop, Open WebUI tool discovery, MCP/GIS integration, REST-agent fallback behavior, and native KB/GIS routing fixes. Current version: `0.4.7-kb-retrieval-fix`.
+
+- `native_pipeline/multiagent/owui_native_deep_research_multiagent.py`  
+  Native Open WebUI multi-agent research pipe with main-agent routing, specialist agents, KB-scoped querying, citations, and OpenWebUI model specialist support. Current version: `0.9.4-mainagentyulong-openwebui-router`.
 
 ## Requirements
 
@@ -48,7 +53,8 @@ Each historical source snapshot was committed as a separate version step:
 
 - External pipeline: `0.1.0` through `0.1.9`
 - Native pipeline: `v001` through `v006`
-- Dynamic tool pipeline: `v007`, `v008`, `v010` through `v015`, `v017` through `v022`, `v024` through `v031`, and `v033`
+- Dynamic tool pipeline: `v007`, `v008`, `v010` through `v015`, `v017` through `v022`, `v024` through `v031`, `v033` through `v042`, and `0.4.3` through `0.4.7`
+- Multiagent pipeline: initial multi-agent snapshots, `0.6.0` through `0.9.0`, `0.9.2`, `0.9.3`, and `0.9.4`
 
 Use Git history to inspect a specific file's version history:
 
@@ -56,6 +62,7 @@ Use Git history to inspect a specific file's version history:
 git log --oneline -- external_pipeline/owui_deep_research_langgraph_pipeline.py
 git log --oneline -- native_pipeline/owui_native_deep_research_pipe.py
 git log --oneline -- native_pipeline/dynamic_tool/owui_native_deep_research_pipe.py
+git log --oneline -- native_pipeline/multiagent/owui_native_deep_research_multiagent.py
 ```
 
 To view or restore a historical version:
