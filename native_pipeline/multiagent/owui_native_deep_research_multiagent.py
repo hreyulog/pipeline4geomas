@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.7.4-kb-scope-prompt-memory
+version: 0.7.5-kb-agent-autonomy
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
@@ -16,11 +16,16 @@ Design:
 - Specialists return structured result packets to main_agent instead of final user-facing reports.
 - A dedicated main-agent final review step re-reads the original question and integrates specialist packets into one final report.
 - KB agent UI shows search_knowledge_files/query_knowledge_files query, count, and scope details.
-- KB agent uses native-like KB behavior: broad first evidence query, selective scoping after discovery, and native note/file viewing tools when available.
+- KB agent is fully autonomous: the pipeline does not inject KB scope, remembered IDs, or synthetic working-memory notes into KB queries.
 - Underlying OpenWebUI/native helper tools are retained, but exposed only inside specialists.
 - KB agent uses the user-provided geology analyst prompt.
-- KB query scoping is agent-controlled: the pipeline displays discovered scope but does not inject knowledge_ids/file_ids automatically.
+- KB query scoping is agent-controlled: kb_agent chooses broad or explicit scope only from the real tool context and tool schema.
 - No legacy single-agent prompt block.
+
+Changes in 0.7.5:
+- Removed KB auto-scope injection flags and helper logic.
+- Removed synthetic KB_WORKING_MEMORY_FOR_NEXT_QUERY notes after file search.
+- kb_agent now relies only on its prompt, actual tool results, and tool schemas to choose broad vs scoped queries.
 """
 
 from __future__ import annotations
@@ -38,7 +43,7 @@ from typing import Any, Optional, ClassVar
 import httpx
 from pydantic import BaseModel, Field
 
-VERSION = "0.7.4-kb-scope-prompt-memory"
+VERSION = "0.7.5-kb-agent-autonomy"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -88,10 +93,6 @@ class Pipe:
             "SOURCE_MIN_SNIPPET_CHARS": 30,
             "KB_SEARCH_FILES_MAX_COUNT": 20,
             "KB_QUERY_MAX_COUNT": 10,
-            "KB_AUTO_SCOPE_QUERY_FROM_FILE_SEARCH": False,
-            "KB_AUTO_SCOPE_QUERY_MODE": "off",  # off = agent decides; no automatic knowledge_id/file_id injection
-            "KB_AUTO_SCOPE_MAX_KNOWLEDGE_IDS": 3,
-            "KB_AUTO_SCOPE_MAX_FILE_IDS": 8,
             "INJECT_REST_AGENT_TOOLS": True,
             "REST_PREFLIGHT_WEB_ENDPOINT": "/api/v1/retrieval/process/web/search",
             "AGENT_HISTORY_ENABLED": True,
@@ -103,12 +104,10 @@ class Pipe:
             "UI_SHOW_UNDERLYING_TOOL_START": False,
             "UI_SHOW_UNDERLYING_TOOL_FINISH": False,
             "UI_SHOW_COUNT_REDUCTION_NOTES": False,
-            "UI_SHOW_KB_SCOPE_REMEMBER_NOTES": True,
             "UI_SHOW_KB_QUERY_DETAILS": True,
             "UI_KB_QUERY_MAX_CHARS": 180,
             "UI_KB_SCOPE_MAX_CHARS": 220,
             "UI_KB_FILE_NAMES_MAX": 3,
-            "KB_SEARCH_MEMORY_NOTE_MAX_CHARS": 1800,
             "UI_SHOW_REST_HELPER_INJECTION": False,
             "UI_SHOW_AGENT_INTERACTIONS": True,
             "UI_AGENT_TASK_MAX_CHARS": 320,
@@ -591,20 +590,22 @@ If a GIS tool returns a markdown map link, use it exactly as-is in your response
 
 ## Tool Usage Order — DO NOT SKIP STEPS OR USE TOOLS OUT OF ORDER
 0. Check conversation history — if the data was already retrieved in this session, use it directly.
-1. Answer from internal knowledge first if sufficient.
+1. Use internal knowledge only to form better KB search queries; never use it as evidence for KB tasks.
 2. Knowledge base access — two distinct modes:
    a. LIST/BROWSE files → call **search_knowledge_files** with NO semantic query. Return the file list as-is. Do not run semantic search for this task.
    b. ANSWER A QUESTION about content → use query_knowledge_files() with relevant keywords. Max 10 sources per query. Expand search gradually from broad to specific.
 First, discover knowledge base ID and filenames in it, may be it should be enough to answer.
 
 ## KB Scope Discipline — agent-owned, not automatic
+- The pipeline will not inject knowledge_id/file_id, remembered scope, or synthetic working-memory notes for you.
+- Decide yourself from actual search_knowledge_files/query_knowledge_files outputs whether the next query should be broad or explicitly scoped.
 - search_knowledge_files returns candidate filenames plus knowledge_id/file_id. Treat these IDs as your own working memory for this task.
 - If search_knowledge_files returned relevant files/bases for the current subtopic, your next targeted query_knowledge_files for that same subtopic should include the returned knowledge_id/knowledge_ids or file_id/file_ids whenever the tool schema supports it.
 - Use an unscoped/broad query_knowledge_files only when: (1) file discovery returned nothing useful, (2) you deliberately need global recall, or (3) you are switching to a new subtopic whose relevant KB/file is not yet known.
 - Do not ignore relevant IDs that were just returned by search_knowledge_files. If you choose not to use scope, briefly state why in your internal reasoning/tool query strategy.
 - Do not spend all iterations on discovery: after 1–3 useful search_knowledge_files calls, start query_knowledge_files and then refine.
 3. ONLY if GIS data is explicitly requested for a specific object, Data Cube, modeling, or study cards → use GIS tools / knowledge graph.
-4. search_web → only if knowledge base returned nothing.
+4. Do not use web tools inside kb_agent. If KB evidence is insufficient, report the limitation to main_agent.
 5. sub_agent → only when >5 tool calls are needed.
 6. submission-analysis → for application/submission analysis tasks.
 7. Never use GIS data unless the user explicitly asks for it.
@@ -639,7 +640,7 @@ If the user asks for a definition or verification of a geological term or concep
 
 REMEMBER — FILENAMES ARE MEANINGFUL. USE THEM.
 IF USER ASK TO EXPLAIN OR VERIFY SOMETHING — ALWAYS USE KNOWLEDGE BASE "Справочная литература". IF IT IS UNAVAILABLE — INFORM THE USER.
-IF USER ASKS FOR BROAD INFORMATION — INCLUDE WEB SEARCH RESULTS.
+IF USER ASKS FOR BROAD INFORMATION — USE KB EVIDENCE ONLY INSIDE kb_agent; main_agent may call web_agent separately when allowed.
 """.strip())
 
     def _gis_agent_prompt(self) -> str:
@@ -1784,13 +1785,6 @@ Final review rules:
                 )
 
             text = self._stringify(result)
-            if self._is_kb_file_search_tool_name(tool_name, tool):
-                scope_note = self._remember_kb_file_search_scope(result, extra_params)
-                if scope_note:
-                    await self._emit_kb_note(event_emitter, scope_note)
-                memory_note = self._kb_scope_working_memory_text(extra_params, tool)
-                if memory_note:
-                    text = text + "\n\n" + memory_note
             if tool_name not in {"kb_agent", "gis_agent", "web_agent"}:
                 self._collect_sources(tool_name, args, result, text, extra_params)
             if self._show_tool_finish(tool_name):
@@ -1930,212 +1924,15 @@ Final review rules:
                 )
             query_no = int(extra_params.get("__kb_query_call_count__") or 0) + 1
             extra_params["__kb_query_call_count__"] = query_no
-            # v0.7.3: do not inject knowledge_id/file_id scope automatically.
-            # kb_agent sees search_knowledge_files results in its own tool-loop
-            # context and must decide whether each query_knowledge_files call should
-            # be broad/unscoped or scoped. We only display the scope it chose in UI.
+            # v0.7.5: no automatic KB scope injection and no synthetic scope memory.
+            # kb_agent must decide from the real tool context whether each query
+            # should be broad/unscoped or explicitly scoped. We only display the
+            # scope it chose in UI.
             if not self._has_kb_scope_args(out):
                 notes.append("agent-chosen query scope: broad/unscoped")
             else:
                 notes.append("agent-chosen query scope: explicit")
         return out, " | ".join(notes)
-
-    def _inject_last_kb_search_scope(
-        self, args: dict[str, Any], tool: Any, extra_params: dict[str, Any]
-    ) -> str:
-        scope = extra_params.get("__last_kb_file_search_scope__") or {}
-        if not isinstance(scope, dict):
-            return ""
-        props = self._tool_properties(tool)
-        if not props:
-            return ""
-
-        knowledge_ids = list(scope.get("knowledge_ids") or [])[
-            : int(getattr(self.valves, "KB_AUTO_SCOPE_MAX_KNOWLEDGE_IDS", 3))
-        ]
-        file_ids = list(scope.get("file_ids") or [])[
-            : int(getattr(self.valves, "KB_AUTO_SCOPE_MAX_FILE_IDS", 8))
-        ]
-
-        injected: list[str] = []
-        if file_ids:
-            if "file_ids" in props:
-                args["file_ids"] = file_ids
-                injected.append(f"file_ids={len(file_ids)}")
-            elif "file_id" in props:
-                args["file_id"] = file_ids[0]
-                injected.append("file_id=1")
-            elif "document_ids" in props:
-                args["document_ids"] = file_ids
-                injected.append(f"document_ids={len(file_ids)}")
-            elif "document_id" in props:
-                args["document_id"] = file_ids[0]
-                injected.append("document_id=1")
-
-        if knowledge_ids:
-            if "knowledge_ids" in props:
-                args["knowledge_ids"] = knowledge_ids
-                injected.append(f"knowledge_ids={len(knowledge_ids)}")
-            elif "knowledge_id" in props:
-                args["knowledge_id"] = knowledge_ids[0]
-                injected.append("knowledge_id=1")
-            elif "knowledge_base_ids" in props:
-                args["knowledge_base_ids"] = knowledge_ids
-                injected.append(f"knowledge_base_ids={len(knowledge_ids)}")
-            elif "knowledge_base_id" in props:
-                args["knowledge_base_id"] = knowledge_ids[0]
-                injected.append("knowledge_base_id=1")
-            elif "collection_ids" in props:
-                args["collection_ids"] = knowledge_ids
-                injected.append(f"collection_ids={len(knowledge_ids)}")
-            elif "collection_id" in props:
-                args["collection_id"] = knowledge_ids[0]
-                injected.append("collection_id=1")
-            elif "database_ids" in props:
-                args["database_ids"] = knowledge_ids
-                injected.append(f"database_ids={len(knowledge_ids)}")
-            elif "database_id" in props:
-                args["database_id"] = knowledge_ids[0]
-                injected.append("database_id=1")
-            elif "kb_ids" in props:
-                args["kb_ids"] = knowledge_ids
-                injected.append(f"kb_ids={len(knowledge_ids)}")
-            elif "kb_id" in props:
-                args["kb_id"] = knowledge_ids[0]
-                injected.append("kb_id=1")
-
-        return "scoped query: " + ", ".join(injected) if injected else ""
-
-    def _remember_kb_file_search_scope(
-        self, raw: Any, extra_params: dict[str, Any]
-    ) -> str:
-        parsed = raw
-        if isinstance(parsed, str):
-            try:
-                parsed = json.loads(parsed)
-            except Exception:
-                return ""
-
-        knowledge_ids: list[str] = []
-        file_ids: list[str] = []
-        file_names: list[str] = []
-        knowledge_names: list[str] = []
-
-        def add_unique(bucket: list[str], value: Any, limit: int = 20) -> None:
-            text = str(value or "").strip()
-            if text and text not in bucket and len(bucket) < limit:
-                bucket.append(text)
-
-        def walk(obj: Any, depth: int = 0) -> None:
-            if depth > 6:
-                return
-            if isinstance(obj, list):
-                for item in obj[:50]:
-                    walk(item, depth + 1)
-                return
-            if not isinstance(obj, dict):
-                return
-
-            has_file_context = any(
-                k in obj
-                for k in (
-                    "filename",
-                    "file_name",
-                    "name",
-                    "source",
-                    "knowledge_id",
-                    "knowledge_name",
-                )
-            )
-            for key in (
-                "knowledge_id",
-                "knowledge_base_id",
-                "collection_id",
-                "database_id",
-                "kb_id",
-            ):
-                if obj.get(key):
-                    add_unique(knowledge_ids, obj.get(key))
-            for key in ("file_id", "document_id"):
-                if obj.get(key):
-                    add_unique(file_ids, obj.get(key))
-            if (
-                has_file_context
-                and obj.get("id")
-                and not str(obj.get("id")).startswith("http")
-            ):
-                add_unique(file_ids, obj.get("id"))
-            for key in ("filename", "file_name", "name", "source", "document_name"):
-                if obj.get(key):
-                    add_unique(file_names, obj.get(key))
-            for key in ("knowledge_name", "collection_name", "database_name"):
-                if obj.get(key):
-                    add_unique(knowledge_names, obj.get(key))
-
-            for key in (
-                "results",
-                "files",
-                "items",
-                "data",
-                "documents",
-                "sources",
-                "metadata",
-            ):
-                if key in obj:
-                    walk(obj.get(key), depth + 1)
-
-        walk(parsed)
-        if not knowledge_ids and not file_ids:
-            return ""
-        scope = {
-            "knowledge_ids": knowledge_ids,
-            "file_ids": file_ids,
-            "file_names": file_names,
-            "knowledge_names": knowledge_names,
-            "updated_at": time.time(),
-        }
-        extra_params["__last_kb_file_search_scope__"] = scope
-        file_preview = ""
-        if file_names:
-            names = file_names[: int(getattr(self.valves, "UI_KB_FILE_NAMES_MAX", 3))]
-            file_preview = " | files: " + "; ".join(truncate_text(x, 70) for x in names)
-        return f"observed search scope: {len(knowledge_ids)} KB, {len(file_ids)} file/doc{file_preview}"
-
-
-    def _kb_scope_working_memory_text(self, extra_params: dict[str, Any], query_tool: Any = None) -> str:
-        """Append an agent-visible memory note after search_knowledge_files.
-
-        This does not modify tool arguments. It only makes the discovered KB/file
-        scope explicit in the tool result so kb_agent can decide whether to use it
-        in its next query_knowledge_files call.
-        """
-        scope = extra_params.get("__last_kb_file_search_scope__") or {}
-        if not isinstance(scope, dict):
-            return ""
-        knowledge_ids = list(scope.get("knowledge_ids") or [])
-        file_ids = list(scope.get("file_ids") or [])
-        file_names = list(scope.get("file_names") or [])
-        knowledge_names = list(scope.get("knowledge_names") or [])
-        if not knowledge_ids and not file_ids:
-            return ""
-
-        max_chars = int(getattr(self.valves, "KB_SEARCH_MEMORY_NOTE_MAX_CHARS", 1800))
-        lines = [
-            "KB_WORKING_MEMORY_FOR_NEXT_QUERY:",
-            "- This is not an automatic scope injection. It is context for kb_agent's own next decision.",
-            "- If these files/knowledge bases are relevant to the current subtopic, prefer a targeted query_knowledge_files call using the returned scope fields that the tool schema supports.",
-            "- Use an unscoped query only for deliberate broad recall or when this scope is not relevant.",
-        ]
-        if knowledge_ids:
-            lines.append("- candidate knowledge_ids: " + ", ".join(knowledge_ids[:8]))
-        if file_ids:
-            lines.append("- candidate file_ids: " + ", ".join(file_ids[:12]))
-        if knowledge_names:
-            lines.append("- candidate knowledge_names: " + "; ".join(truncate_text(x, 120) for x in knowledge_names[:5]))
-        if file_names:
-            lines.append("- candidate filenames: " + "; ".join(truncate_text(x, 120) for x in file_names[:8]))
-        lines.append("- Example decision: query_knowledge_files(query='...', knowledge_id='<relevant id>', count=10) or query_knowledge_files(query='...', file_id='<relevant id>', count=10), if those parameters are available in the schema.")
-        return truncate_text("\n".join(lines), max_chars)
 
     # ------------------------------------------------------------------
     # Filtering / routing
@@ -3286,13 +3083,6 @@ Final review rules:
                     self.valves, "UI_SHOW_COUNT_REDUCTION_NOTES", False
                 ):
                     visible.append("⚖️ " + chunk)
-            elif lower.startswith("remembered scope") or lower.startswith("observed search scope"):
-                if self._ui_verbose() or getattr(
-                    self.valves, "UI_SHOW_KB_SCOPE_REMEMBER_NOTES", True
-                ):
-                    visible.append("📌 " + chunk)
-            elif lower.startswith("scoped query"):
-                visible.append("🎯 " + chunk)
             else:
                 visible.append(chunk)
         if visible:
