@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.4.3-first-phase-stability-fix
+version: 0.4.4-lazy-web-gis-helper-injection
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe.
@@ -10,10 +10,11 @@ Design:
 - KB search is ONLY OpenWebUI native knowledge tools: query_knowledge_files / search_knowledge_files / view_knowledge_file / view_file.
 - No rest_kb_search.
 - No skilled_document_search wrapper.
-- Adds REST web helper and 16 explicit GIS REST helper tools.
+- Lazily injects REST web helper and 16 explicit GIS REST helper tools only when query intent needs them.
 - Fixes GIS-only follow-ups by restricting the available tool set when the user explicitly asks for GIS only.
 - Fixes citation events for direct string final answers.
 - Fixes gis_search_layers fallback by adding _filter_gis_layers_locally.
+- Adds query-intent lazy injection for fallback REST web/GIS helper tools.
 """
 
 from __future__ import annotations
@@ -84,6 +85,7 @@ class Pipe:
             "TOOL_RESULT_MAX_CHARS": 30000,
             "MIN_INFORMATIVE_TOOL_CHARS": 80,
             "INJECT_REST_AGENT_TOOLS": True,
+            "LAZY_INJECT_REST_HELPERS": True,
             "REST_PREFLIGHT_WEB_ENDPOINT": "/api/v1/retrieval/process/web/search",
             "ENABLE_MCP_TOOL_DISCOVERY": False,
             "MCP_SERVER_URLS": "http://gis-mcp-server:8000,http://172.17.0.1:10002,http://127.0.0.1:10002",
@@ -117,7 +119,7 @@ class Pipe:
         self._debug(
             "initialized",
             {
-                "version": "0.4.2",
+                "version": "0.4.4",
                 "LLM_BASE_URL": self.valves.LLM_BASE_URL,
                 "LLM_MODEL": self.valves.LLM_MODEL,
             },
@@ -184,6 +186,7 @@ class Pipe:
         }
 
         tools_dict = await self._load_tools(
+            query=query,
             request=__request__,
             user=__user__,
             model=__model__,
@@ -288,6 +291,7 @@ class Pipe:
     async def _load_tools(
         self,
         *,
+        query: str = "",
         request: Any,
         user: Optional[dict[str, Any]],
         model: Optional[dict[str, Any]],
@@ -352,33 +356,61 @@ class Pipe:
             mcp_tools = await self._load_mcp_tools(event_emitter=event_emitter)
             tools.update(mcp_tools)
 
-        if getattr(self.valves, "INJECT_REST_AGENT_TOOLS", True):
-            rest_tools = self._make_rest_agent_tools()
-            for name, tool in rest_tools.items():
-                if name not in tools:
-                    tools[name] = tool
+        helper_intent = self._infer_helper_tool_intent(query)
+        lazy_helpers = bool(getattr(self.valves, "LAZY_INJECT_REST_HELPERS", True))
+        inject_web_helper = (not lazy_helpers) or ("web" in helper_intent)
+        inject_gis_helpers = (not lazy_helpers) or ("gis" in helper_intent)
+        if lazy_helpers:
             await self._emit(
                 event_emitter,
-                "🧩 Injected native helper tools: rest_web_search + 16 gis_* tools",
+                "🧭 Helper tool intent: "
+                + (", ".join(sorted(helper_intent)) if helper_intent else "none"),
                 done=False,
             )
 
-        if getattr(self.valves, "INJECT_FALLBACK_WEB_TOOL", True) and not any(
-            n in tools
-            for n in [
-                "search_web",
-                "web_search",
-                "fallback_web_search",
-                "rest_web_search",
-            ]
+        if getattr(self.valves, "INJECT_REST_AGENT_TOOLS", True):
+            rest_tools = self._make_rest_agent_tools()
+            selected_rest_tools: dict[str, Any] = {}
+            if inject_web_helper and "rest_web_search" in rest_tools:
+                selected_rest_tools["rest_web_search"] = rest_tools["rest_web_search"]
+            if inject_gis_helpers:
+                selected_rest_tools.update(
+                    {k: v for k, v in rest_tools.items() if k.startswith("gis_")}
+                )
+            for name, tool in selected_rest_tools.items():
+                if name not in tools:
+                    tools[name] = tool
+            if selected_rest_tools:
+                await self._emit(
+                    event_emitter,
+                    "🧩 Injected helper tools: "
+                    + ", ".join(sorted(selected_rest_tools.keys())[:8])
+                    + ("…" if len(selected_rest_tools) > 8 else ""),
+                    done=False,
+                )
+
+        if (
+            inject_web_helper
+            and getattr(self.valves, "INJECT_FALLBACK_WEB_TOOL", True)
+            and not any(
+                n in tools
+                for n in [
+                    "search_web",
+                    "web_search",
+                    "fallback_web_search",
+                    "rest_web_search",
+                ]
+            )
         ):
             tools["fallback_web_search"] = self._make_fallback_web_tool()
             await self._emit(
                 event_emitter, "🌐 Injected fallback_web_search", done=False
             )
 
-        if getattr(self.valves, "INJECT_FALLBACK_GIS_REST_TOOLS", True) and not any(
-            self._is_gis_tool_name(n) for n in tools
+        if (
+            inject_gis_helpers
+            and getattr(self.valves, "INJECT_FALLBACK_GIS_REST_TOOLS", True)
+            and not any(self._is_gis_tool_name(n) for n in tools)
         ):
             tools.update(self._make_fallback_gis_rest_tools())
             await self._emit(
@@ -1051,6 +1083,87 @@ class Pipe:
         )
 
     # ------------------------- Scoping -------------------------
+
+    def _infer_helper_tool_intent(self, query: str) -> set[str]:
+        """Infer which injected REST helper families are worth exposing.
+
+        This is intentionally conservative: it only affects extra injected REST
+        helpers, not native OpenWebUI tools already selected by the user/model.
+        """
+        q = (query or "").lower()
+        intents: set[str] = set()
+
+        explicit_scope = self._explicit_tool_scope(query)
+        if explicit_scope in {"web", "gis"}:
+            intents.add(explicit_scope)
+            return intents
+        if explicit_scope == "kb":
+            return intents
+
+        gis_terms = [
+            "gis",
+            "гис",
+            "arcgis",
+            "qgis",
+            "map",
+            "maps",
+            "mapping",
+            "geospatial",
+            "geojson",
+            "shapefile",
+            "layer",
+            "layers",
+            "feature",
+            "features",
+            "project",
+            "spatial",
+            "bbox",
+            "extent",
+            "crs",
+            "wfs",
+            "wms",
+            "карта",
+            "карты",
+            "слой",
+            "слои",
+            "объект",
+            "объекты",
+            "геодан",
+            "пространствен",
+        ]
+        web_terms = [
+            "web",
+            "internet",
+            "online",
+            "google",
+            "browser",
+            "url",
+            "http://",
+            "https://",
+            "site:",
+            "current",
+            "latest",
+            "today",
+            "news",
+            "recent",
+            "public",
+            "external",
+            "интернет",
+            "веб",
+            "гугл",
+            "сайт",
+            "ссылк",
+            "новост",
+            "последн",
+            "актуальн",
+            "сегодня",
+        ]
+
+        if any(term in q for term in gis_terms):
+            intents.add("gis")
+        if any(term in q for term in web_terms):
+            intents.add("web")
+        return intents
 
     def _explicit_tool_scope(self, query: str) -> Optional[str]:
         q = (query or "").lower()
