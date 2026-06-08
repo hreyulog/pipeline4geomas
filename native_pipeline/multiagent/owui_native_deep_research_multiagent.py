@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.6.9-main-agent-final-review
+version: 0.7.0-dialogue-split-final
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
@@ -8,8 +8,9 @@ Clean multi-agent Pipe.
 Design:
 - Main agent sees 3 specialist tools: kb_agent, gis_agent, web_agent.
 - Main agent always remains the router/orchestrator; explicit scopes only limit which specialist tools it can call.
-- Specialists receive the original user request and maintain per-chat history_dialogue.
-- Four independent dialogue histories are kept: main_agent, kb_agent, gis_agent, web_agent.
+- Specialists receive the original user request and maintain per-chat specialist_history_dialogue.
+- Main agent keeps two separate dialogue histories: user_history_dialogue and agents_history_dialogue.
+- user_history_dialogue is used for user-facing context; agents_history_dialogue is used for main_agent ↔ specialist communication and final review.
 - Compact UI status mode reduces noisy per-tool start/finish messages.
 - Agent interaction UI shows main_agent → specialist task handoff and specialist → main_agent result packet summary.
 - Specialists return structured result packets to main_agent instead of final user-facing reports.
@@ -34,8 +35,7 @@ from typing import Any, Optional, ClassVar
 import httpx
 from pydantic import BaseModel, Field
 
-
-VERSION = "0.6.9-main-agent-final-review"
+VERSION = "0.7.0-dialogue-split-final"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -66,7 +66,9 @@ class Pipe:
         IGNORE_ATTACHED_CHAT_FILES: bool = Field(default=True)
 
         OWUI_BASE_URL: str = Field(default="")
-        OWUI_SERVICE_TOKEN: str = Field(default="", description="Bearer token for REST web helper.")
+        OWUI_SERVICE_TOKEN: str = Field(
+            default="", description="Bearer token for REST web helper."
+        )
         GIS_BASE_URL: str = Field(default="http://172.17.0.1:10002")
 
         DEBUG_PRINTS: bool = Field(default=False)
@@ -120,9 +122,12 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = f"OWUI Native Deep Research v{VERSION}"
         self.valves = self.Valves()
-        # Per-chat dialogue memory for the four agents. This intentionally stores
-        # dialogue only (user/task text + assistant result), not structured agent state.
-        self._agent_history_dialogues: dict[str, dict[str, list[dict[str, str]]]] = {}
+        # Per-chat dialogue memory. This intentionally stores dialogue only, not structured agent state.
+        # Layout per session:
+        # - user_history_dialogue: user ↔ final assistant communication
+        # - agents_history_dialogue: main_agent ↔ specialist handoffs/returns
+        # - specialist_history_dialogue: each specialist's own dialogue continuity
+        self._agent_history_dialogues: dict[str, dict[str, Any]] = {}
         self._debug("initialized", {"version": VERSION, "model": self.valves.LLM_MODEL})
 
     def pipes(self):
@@ -157,7 +162,9 @@ class Pipe:
             yield json.dumps({"title": "🔎 Research"}, ensure_ascii=False)
             return
 
-        await self._emit(__event_emitter__, f"🧭 Multi-agent pipe started v{VERSION}", done=False)
+        await self._emit(
+            __event_emitter__, f"🧭 Multi-agent pipe started v{VERSION}", done=False
+        )
         await self._emit(
             __event_emitter__,
             f"🤖 LLM endpoint: {self.valves.LLM_BASE_URL.rstrip('/')} | model: {self.valves.LLM_MODEL}",
@@ -178,7 +185,11 @@ class Pipe:
             "__files__": (
                 []
                 if self.valves.IGNORE_ATTACHED_CHAT_FILES
-                else ((__files__ or body.get("files", [])) if isinstance(body, dict) else (__files__ or []))
+                else (
+                    (__files__ or body.get("files", []))
+                    if isinstance(body, dict)
+                    else (__files__ or [])
+                )
             ),
             "__tool_sources__": [],
             "__latest_user_query__": query,
@@ -203,11 +214,13 @@ class Pipe:
         # specialist set (for example KB-only -> main agent sees kb_agent only).
         # The selected specialist still receives the original user request and
         # keeps its own discovery/search/query/analyze loop.
-        specialist_tools = self._make_specialist_agent_tools(underlying_tools, extra_params, specialist_scope)
+        specialist_tools = self._make_specialist_agent_tools(
+            underlying_tools, extra_params, specialist_scope
+        )
 
         await self._emit(
             __event_emitter__,
-            f"🧠 Main agent → {', '.join(sorted(specialist_tools))} | tools: {len(underlying_tools)} | history: on",
+            f"🧠 Main agent → {', '.join(sorted(specialist_tools))} | tools: {len(underlying_tools)} | user/agents history: on",
             done=False,
         )
 
@@ -223,23 +236,38 @@ class Pipe:
             )
         except Exception as exc:
             self._debug("main_agent_failed", f"{type(exc).__name__}: {exc}")
-            await self._emit(__event_emitter__, f"❌ Main agent failed: {type(exc).__name__}", done=True)
+            await self._emit(
+                __event_emitter__,
+                f"❌ Main agent failed: {type(exc).__name__}",
+                done=True,
+            )
             yield "Main agent failed. Check server logs for details."
             return
 
-        prepared_sources = self._prepare_sources(extra_params.get("__tool_sources__") or [], query=query)
+        prepared_sources = self._prepare_sources(
+            extra_params.get("__tool_sources__") or [], query=query
+        )
         if prepared_sources:
-            await self._emit(__event_emitter__, f"🔖 Citation sources prepared: {len(prepared_sources)}", done=False)
+            await self._emit(
+                __event_emitter__,
+                f"🔖 Citation sources prepared: {len(prepared_sources)}",
+                done=False,
+            )
             await self._emit_openwebui_citations(__event_emitter__, prepared_sources)
 
         specialist_packets = extra_params.get("__specialist_packets__") or []
-        await self._emit(__event_emitter__, f"🧩 Final synthesis from {len(specialist_packets)} specialist packet(s)", done=False)
+        await self._emit(
+            __event_emitter__,
+            f"🧩 Final synthesis from {len(specialist_packets)} specialist packet(s)",
+            done=False,
+        )
         final_messages = self._build_final_synthesis_messages(
             user_query=query,
             conversation_messages=messages,
             main_result=result,
             specialist_packets=specialist_packets,
             prepared_sources=prepared_sources,
+            extra_params=extra_params,
         )
         final_messages = self._inject_citation_context(final_messages, prepared_sources)
         final_fallback = self._fallback_synthesis_from_packets(
@@ -250,18 +278,31 @@ class Pipe:
         # For synthesis, prefer non-streaming by default. Some OpenAI-compatible
         # local endpoints occasionally return no streamed content for long
         # synthesis prompts; never fall back to the main-agent routing placeholder.
-        use_stream_for_synthesis = bool(getattr(self.valves, "FINAL_SYNTHESIS_USE_STREAM", False))
+        use_stream_for_synthesis = bool(
+            getattr(self.valves, "FINAL_SYNTHESIS_USE_STREAM", False)
+        )
+        final_answer_for_history = ""
         if self.valves.STREAM_FINAL_ANSWER and use_stream_for_synthesis:
             emitted = False
-            async for chunk in self._final_without_tools_stream(final_messages, synthesis=True):
+            chunks: list[str] = []
+            async for chunk in self._final_without_tools_stream(
+                final_messages, synthesis=True
+            ):
                 emitted = True
+                chunks.append(str(chunk))
                 yield chunk
-            if not emitted:
+            if emitted:
+                final_answer_for_history = "".join(chunks)
+            else:
                 answer = await self._final_without_tools(final_messages, synthesis=True)
-                yield answer or final_fallback
+                final_answer_for_history = answer or final_fallback
+                yield final_answer_for_history
         else:
             answer = await self._final_without_tools(final_messages, synthesis=True)
-            yield answer or final_fallback
+            final_answer_for_history = answer or final_fallback
+            yield final_answer_for_history
+
+        self._append_user_history_dialogue(extra_params, query, final_answer_for_history)
 
         await self._emit(
             __event_emitter__,
@@ -279,39 +320,82 @@ class Pipe:
     def _format_prompt(self, prompt: str) -> str:
         return prompt.replace("{{CURRENT_DATETIME}}", self._current_datetime())
 
-
     # ------------------------------------------------------------------
     # Agent dialogue history
     # ------------------------------------------------------------------
 
-    def _session_key(self, body: dict, metadata: dict[str, Any], chat_id: Optional[str]) -> str:
+    def _session_key(
+        self, body: dict, metadata: dict[str, Any], chat_id: Optional[str]
+    ) -> str:
         key = chat_id or (metadata or {}).get("chat_id") or (body or {}).get("chat_id")
         if key:
             return str(key)
         # If OpenWebUI does not provide a chat_id, avoid leaking history between chats.
         return "ephemeral:" + str(uuid.uuid4())
 
-    def _ensure_agent_history_dialogues(self, session_key: str) -> dict[str, list[dict[str, str]]]:
+    def _ensure_agent_history_dialogues(
+        self, session_key: str
+    ) -> dict[str, Any]:
+        """Ensure separate user/agent/specialist dialogue channels for this chat."""
         if session_key not in self._agent_history_dialogues:
             self._agent_history_dialogues[session_key] = {
-                "main_agent": [],
-                "kb_agent": [],
-                "gis_agent": [],
-                "web_agent": [],
+                "user_history_dialogue": [],
+                "agents_history_dialogue": [],
+                "specialist_history_dialogue": {
+                    "kb_agent": [],
+                    "gis_agent": [],
+                    "web_agent": [],
+                },
             }
         else:
-            for name in ("main_agent", "kb_agent", "gis_agent", "web_agent"):
-                self._agent_history_dialogues[session_key].setdefault(name, [])
+            root = self._agent_history_dialogues[session_key]
+            root.setdefault("user_history_dialogue", [])
+            root.setdefault("agents_history_dialogue", [])
+            root.setdefault("specialist_history_dialogue", {})
+            for name in ("kb_agent", "gis_agent", "web_agent"):
+                root["specialist_history_dialogue"].setdefault(name, [])
         return self._agent_history_dialogues[session_key]
 
-    def _get_agent_history_dialogue(self, agent_name: str, extra_params: dict[str, Any]) -> list[dict[str, str]]:
-        if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
-            return []
+    def _get_dialogue_root(self, extra_params: dict[str, Any]) -> dict[str, Any]:
         session_key = str(extra_params.get("__session_key__") or "")
         if not session_key:
+            return {
+                "user_history_dialogue": [],
+                "agents_history_dialogue": [],
+                "specialist_history_dialogue": {
+                    "kb_agent": [],
+                    "gis_agent": [],
+                    "web_agent": [],
+                },
+            }
+        return self._ensure_agent_history_dialogues(session_key)
+
+    def _get_user_history_dialogue(self, extra_params: dict[str, Any]) -> list[dict[str, str]]:
+        if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
             return []
-        histories = self._ensure_agent_history_dialogues(session_key)
-        return histories.setdefault(agent_name, [])
+        return self._get_dialogue_root(extra_params).setdefault("user_history_dialogue", [])
+
+    def _get_agents_history_dialogue(self, extra_params: dict[str, Any]) -> list[dict[str, str]]:
+        if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
+            return []
+        return self._get_dialogue_root(extra_params).setdefault("agents_history_dialogue", [])
+
+    def _get_agent_history_dialogue(
+        self, agent_name: str, extra_params: dict[str, Any]
+    ) -> list[dict[str, str]]:
+        """Backward-compatible accessor used by specialist loops.
+
+        main_agent no longer uses a single mixed history. It gets user_history_dialogue
+        plus agents_history_dialogue as separate context blocks. Specialists get only
+        their own specialist_history_dialogue.
+        """
+        if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
+            return []
+        if agent_name == "main_agent":
+            return self._get_user_history_dialogue(extra_params)
+        root = self._get_dialogue_root(extra_params)
+        specialists = root.setdefault("specialist_history_dialogue", {})
+        return specialists.setdefault(agent_name, [])
 
     def _history_input_from_messages(self, messages: list[dict[str, Any]]) -> str:
         for m in reversed(messages or []):
@@ -319,38 +403,97 @@ class Pipe:
                 return str(m.get("content") or "")
         return ""
 
-    def _agent_history_context_messages(self, agent_name: str, extra_params: dict[str, Any]) -> list[dict[str, str]]:
-        history = self._get_agent_history_dialogue(agent_name, extra_params)
-        if not history:
-            return []
-        max_chars = int(getattr(self.valves, "AGENT_HISTORY_CONTEXT_MAX_CHARS", 10000))
+    def _format_dialogue_items(self, items: list[dict[str, Any]], max_chars: int) -> str:
         lines: list[str] = []
         total = 0
-        # Keep the newest turns, but preserve their order in the prompt.
-        for item in reversed(history):
-            role = item.get("role", "assistant")
-            content = str(item.get("content") or "")
+        for item in reversed(items or []):
+            role = item.get("role") or item.get("type") or "entry"
+            if "from" in item or "to" in item:
+                role = f"{item.get('from', '')}→{item.get('to', '')}:{item.get('type', 'message')}"
+            content = item.get("content") or item.get("summary") or item.get("task") or ""
+            if item.get("constraints"):
+                content += f" | constraints: {item.get('constraints')}"
+            if item.get("status"):
+                content += f" | status: {item.get('status')}"
             line = f"{role}: {content}"
             if total + len(line) > max_chars:
                 break
             lines.append(line)
             total += len(line)
-        if not lines:
-            return []
         lines.reverse()
-        context = (
-            f"Previous {agent_name} history_dialogue for this chat. "
-            "Use it for continuity and to avoid repeating already completed searches. "
-            "It is dialogue memory, not a source citation and not structured state.\n"
-            + "\n".join(lines)
-        )
-        return [{"role": "system", "content": context}]
+        return "\n".join(lines)
 
-    def _append_agent_history_dialogue(self, agent_name: str, extra_params: dict[str, Any], user_text: str, assistant_text: str) -> None:
+    def _agent_history_context_messages(
+        self, agent_name: str, extra_params: dict[str, Any]
+    ) -> list[dict[str, str]]:
+        if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
+            return []
+        max_chars = int(getattr(self.valves, "AGENT_HISTORY_CONTEXT_MAX_CHARS", 10000))
+        messages: list[dict[str, str]] = []
+
+        user_history_text = self._format_dialogue_items(
+            self._get_user_history_dialogue(extra_params), max_chars // 2
+        )
+        if user_history_text:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "Previous user_history_dialogue for this chat. Use it for user-facing context, "
+                        "preferences, constraints, and continuity. It is not a source citation.\n"
+                        + user_history_text
+                    ),
+                }
+            )
+
+        if agent_name == "main_agent":
+            agents_history_text = self._format_dialogue_items(
+                self._get_agents_history_dialogue(extra_params), max_chars // 2
+            )
+            if agents_history_text:
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            "Previous agents_history_dialogue for this chat. This is main_agent ↔ specialist "
+                            "communication history. Use it to avoid duplicate routing and for final review.\n"
+                            + agents_history_text
+                        ),
+                    }
+                )
+            return messages
+
+        specialist_history = self._get_agent_history_dialogue(agent_name, extra_params)
+        specialist_history_text = self._format_dialogue_items(specialist_history, max_chars // 2)
+        if specialist_history_text:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        f"Previous {agent_name} specialist_history_dialogue for this chat. "
+                        "Use it for specialist continuity and to avoid repeating already completed searches. "
+                        "It is not structured state and not a source citation.\n"
+                        + specialist_history_text
+                    ),
+                }
+            )
+        return messages
+
+    def _append_agent_history_dialogue(
+        self,
+        agent_name: str,
+        extra_params: dict[str, Any],
+        user_text: str,
+        assistant_text: str,
+    ) -> None:
+        """Append specialist dialogue only.
+
+        main_agent user-facing history is stored by _append_user_history_dialogue,
+        and main ↔ specialist communication is stored by _append_agents_history_dialogue.
+        """
         if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
             return
-        session_key = str(extra_params.get("__session_key__") or "")
-        if not session_key:
+        if agent_name == "main_agent":
             return
         history = self._get_agent_history_dialogue(agent_name, extra_params)
         limit = int(getattr(self.valves, "AGENT_HISTORY_ITEM_MAX_CHARS", 1800))
@@ -358,13 +501,40 @@ class Pipe:
             history.append({"role": "user", "content": truncate_text(user_text, limit)})
         if assistant_text:
             history.append({"role": "assistant", "content": truncate_text(assistant_text, limit)})
+        self._trim_dialogue(history)
+
+    def _append_user_history_dialogue(self, extra_params: dict[str, Any], user_text: str, assistant_text: str) -> None:
+        if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
+            return
+        history = self._get_user_history_dialogue(extra_params)
+        limit = int(getattr(self.valves, "AGENT_HISTORY_ITEM_MAX_CHARS", 1800))
+        if user_text:
+            history.append({"role": "user", "content": truncate_text(user_text, limit)})
+        if assistant_text:
+            history.append({"role": "assistant", "content": truncate_text(assistant_text, limit)})
+        self._trim_dialogue(history)
+
+    def _append_agents_history_dialogue(self, extra_params: dict[str, Any], entry: dict[str, Any]) -> None:
+        if not getattr(self.valves, "AGENT_HISTORY_ENABLED", True):
+            return
+        history = self._get_agents_history_dialogue(extra_params)
+        limit = int(getattr(self.valves, "AGENT_HISTORY_ITEM_MAX_CHARS", 1800))
+        clean: dict[str, str] = {}
+        for key, value in (entry or {}).items():
+            if value is None:
+                continue
+            clean[str(key)] = truncate_text(value, limit)
+        if clean:
+            history.append(clean)
+        self._trim_dialogue(history)
+
+    def _trim_dialogue(self, history: list[dict[str, Any]]) -> None:
         max_messages = int(getattr(self.valves, "AGENT_HISTORY_MAX_MESSAGES", 16))
         if max_messages > 0 and len(history) > max_messages:
             del history[:-max_messages]
 
     def _main_agent_prompt(self) -> str:
-        return self._format_prompt(
-            """
+        return self._format_prompt("""
 You are the master geology research orchestrator.
 Date: {{CURRENT_DATETIME}}
 Language: always match the user's language.
@@ -388,13 +558,11 @@ Core rules:
 11. Final answers must be concise, technical, and source-cited.
 12. If a field is not verified by the requested source class, say "No data available for [X]" or "Not verified by available sources".
 13. Do not invent citations or facts.
-""".strip()
-        )
+""".strip())
 
     def _kb_agent_prompt(self) -> str:
         # User-provided KB prompt, preserved intentionally. The pipeline enforces KB-only tools outside the prompt.
-        return self._format_prompt(
-            """
+        return self._format_prompt("""
 You are a geology analyst assistant. Respond with technical precision and always cite sources.
 Date: {{CURRENT_DATETIME}}
 Language: always match the user's language.
@@ -456,12 +624,10 @@ If the user asks for a definition or verification of a geological term or concep
 REMEMBER — FILENAMES ARE MEANINGFUL. USE THEM.
 IF USER ASK TO EXPLAIN OR VERIFY SOMETHING — ALWAYS USE KNOWLEDGE BASE "Справочная литература". IF IT IS UNAVAILABLE — INFORM THE USER.
 IF USER ASKS FOR BROAD INFORMATION — INCLUDE WEB SEARCH RESULTS.
-""".strip()
-        )
+""".strip())
 
     def _gis_agent_prompt(self) -> str:
-        return self._format_prompt(
-            """
+        return self._format_prompt("""
 You are the GIS geology specialist.
 Date: {{CURRENT_DATETIME}}
 Language: always match the user's language.
@@ -472,12 +638,10 @@ If a GIS tool returns a markdown map link, preserve it exactly as-is.
 Do not use knowledge-base or web evidence.
 Return concise technical results with project/layer/feature metadata and citations when available.
 If data is missing, say "No data available for [X]".
-""".strip()
-        )
+""".strip())
 
     def _web_agent_prompt(self) -> str:
-        return self._format_prompt(
-            """
+        return self._format_prompt("""
 You are the public web research specialist.
 Date: {{CURRENT_DATETIME}}
 Language: always match the user's language.
@@ -486,8 +650,7 @@ Allowed domain: public web/current/broad external information only.
 Prefer authoritative sources. Return concise findings with source title, URL/source metadata, publication date when available, and relevance.
 Do not use GIS or knowledge-base tools.
 If no reliable source is found, say "No data available for [X]".
-""".strip()
-        )
+""".strip())
 
     # ------------------------------------------------------------------
     # Tool loading and specialist wrappers
@@ -509,7 +672,11 @@ If no reliable source is found, say "No data available for [X]".
             try:
                 from open_webui.utils.tools import get_tools, get_builtin_tools
 
-                ids = [x.strip() for x in self.valves.AVAILABLE_TOOL_IDS.split(",") if x.strip()]
+                ids = [
+                    x.strip()
+                    for x in self.valves.AVAILABLE_TOOL_IDS.split(",")
+                    if x.strip()
+                ]
                 if not ids and isinstance(metadata.get("tool_ids"), list):
                     ids = [str(x) for x in metadata.get("tool_ids", [])]
                 if self_tool_id:
@@ -527,7 +694,9 @@ If no reliable source is found, say "No data available for [X]".
                     if isinstance(loaded, dict):
                         tools.update(loaded)
 
-                features = metadata.get("features", {}) if isinstance(metadata, dict) else {}
+                features = (
+                    metadata.get("features", {}) if isinstance(metadata, dict) else {}
+                )
                 builtins = await self._maybe_await(
                     get_builtin_tools(
                         request=request,
@@ -546,13 +715,21 @@ If no reliable source is found, say "No data available for [X]".
                 )
                 self._debug("owui_tool_loading_failed", f"{type(exc).__name__}: {exc}")
         else:
-            self._debug("owui_tools_skip", "__request__ missing; OWUI tools cannot be loaded")
+            self._debug(
+                "owui_tools_skip", "__request__ missing; OWUI tools cannot be loaded"
+            )
 
         if getattr(self.valves, "INJECT_REST_AGENT_TOOLS", True):
             for name, tool in self._make_rest_agent_tools().items():
                 tools.setdefault(name, tool)
-            if str(getattr(self.valves, "UI_STATUS_MODE", "compact")).lower() == "verbose" or getattr(self.valves, "UI_SHOW_REST_HELPER_INJECTION", False):
-                await self._emit(event_emitter, "🧩 Injected REST web + GIS helper tools", done=False)
+            if str(
+                getattr(self.valves, "UI_STATUS_MODE", "compact")
+            ).lower() == "verbose" or getattr(
+                self.valves, "UI_SHOW_REST_HELPER_INJECTION", False
+            ):
+                await self._emit(
+                    event_emitter, "🧩 Injected REST web + GIS helper tools", done=False
+                )
 
         return tools
 
@@ -565,13 +742,21 @@ If no reliable source is found, say "No data available for [X]".
             return self._web_agent_prompt()
         return self._main_agent_prompt()
 
-    def _underlying_tools_for_specialist(self, underlying_tools: dict[str, Any], scope: str) -> dict[str, Any]:
+    def _underlying_tools_for_specialist(
+        self, underlying_tools: dict[str, Any], scope: str
+    ) -> dict[str, Any]:
         if scope == "kb":
-            return {k: v for k, v in underlying_tools.items() if self._is_kb_tool_name(k, v)}
+            return {
+                k: v for k, v in underlying_tools.items() if self._is_kb_tool_name(k, v)
+            }
         if scope == "gis":
-            return {k: v for k, v in underlying_tools.items() if self._is_gis_tool_name(k)}
+            return {
+                k: v for k, v in underlying_tools.items() if self._is_gis_tool_name(k)
+            }
         if scope == "web":
-            return {k: v for k, v in underlying_tools.items() if self._is_web_tool_name(k)}
+            return {
+                k: v for k, v in underlying_tools.items() if self._is_web_tool_name(k)
+            }
         return dict(underlying_tools)
 
     def _make_specialist_agent_tools(
@@ -584,7 +769,9 @@ If no reliable source is found, say "No data available for [X]".
         gis_tools = self._underlying_tools_for_specialist(underlying_tools, "gis")
         web_tools = self._underlying_tools_for_specialist(underlying_tools, "web")
 
-        async def kb_agent(task: str, constraints: str = "", expected_output: str = "") -> str:
+        async def kb_agent(
+            task: str, constraints: str = "", expected_output: str = ""
+        ) -> str:
             return await self._run_specialist_agent(
                 agent_name="kb_agent",
                 system_prompt=self._kb_agent_prompt(),
@@ -595,7 +782,9 @@ If no reliable source is found, say "No data available for [X]".
                 extra_params=extra_params,
             )
 
-        async def gis_agent(task: str, constraints: str = "", expected_output: str = "") -> str:
+        async def gis_agent(
+            task: str, constraints: str = "", expected_output: str = ""
+        ) -> str:
             return await self._run_specialist_agent(
                 agent_name="gis_agent",
                 system_prompt=self._gis_agent_prompt(),
@@ -606,7 +795,9 @@ If no reliable source is found, say "No data available for [X]".
                 extra_params=extra_params,
             )
 
-        async def web_agent(task: str, constraints: str = "", expected_output: str = "") -> str:
+        async def web_agent(
+            task: str, constraints: str = "", expected_output: str = ""
+        ) -> str:
             return await self._run_specialist_agent(
                 agent_name="web_agent",
                 system_prompt=self._web_agent_prompt(),
@@ -625,9 +816,18 @@ If no reliable source is found, say "No data available for [X]".
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "task": {"type": "string", "description": "Specialist task to complete. For KB-only tasks, pass the user's original request as-is whenever possible; do not decompose it into a rigid workflow."},
-                            "constraints": {"type": "string", "description": "Source/tool/output constraints only. Do not put the whole plan here."},
-                            "expected_output": {"type": "string", "description": "Expected output shape. Keep brief; the specialist will decide its own search/analyze steps."},
+                            "task": {
+                                "type": "string",
+                                "description": "Specialist task to complete. For KB-only tasks, pass the user's original request as-is whenever possible; do not decompose it into a rigid workflow.",
+                            },
+                            "constraints": {
+                                "type": "string",
+                                "description": "Source/tool/output constraints only. Do not put the whole plan here.",
+                            },
+                            "expected_output": {
+                                "type": "string",
+                                "description": "Expected output shape. Keep brief; the specialist will decide its own search/analyze steps.",
+                            },
                         },
                         "required": ["task"],
                     },
@@ -669,6 +869,18 @@ If no reliable source is found, say "No data available for [X]".
     ) -> str:
         event_emitter = extra_params.get("__event_emitter__")
         interaction_id = self._next_agent_interaction_id(extra_params)
+        self._append_agents_history_dialogue(
+            extra_params,
+            {
+                "type": "handoff",
+                "from": "main_agent",
+                "to": agent_name,
+                "interaction_id": str(interaction_id),
+                "task": task,
+                "constraints": constraints,
+                "expected_output": expected_output,
+            },
+        )
         await self._emit_agent_handoff(
             event_emitter,
             interaction_id=interaction_id,
@@ -677,7 +889,11 @@ If no reliable source is found, say "No data available for [X]".
             constraints=constraints,
             expected_output=expected_output,
         )
-        await self._emit(event_emitter, f"🤖 {agent_name} started ({len(tools_dict)} tools)", done=False)
+        await self._emit(
+            event_emitter,
+            f"🤖 {agent_name} started ({len(tools_dict)} tools)",
+            done=False,
+        )
         original_request = str(extra_params.get("__latest_user_query__") or "").strip()
         user_content = (
             f"Original user request (authoritative):\n{original_request or task}\n\n"
@@ -708,6 +924,17 @@ If no reliable source is found, say "No data available for [X]".
         if isinstance(packets, list):
             packets.append(packet)
         packet_text = json.dumps(packet, ensure_ascii=False, indent=2)
+        self._append_agents_history_dialogue(
+            extra_params,
+            {
+                "type": "return",
+                "from": agent_name,
+                "to": "main_agent",
+                "interaction_id": str(interaction_id),
+                "status": packet.get("status") or "unknown",
+                "summary": packet.get("summary") or content,
+            },
+        )
         await self._emit_agent_return(
             event_emitter,
             interaction_id=interaction_id,
@@ -715,7 +942,6 @@ If no reliable source is found, say "No data available for [X]".
             result_text=packet.get("summary") or content,
         )
         return packet_text
-
 
     def _extract_result_summary(self, text: str, limit: int = 900) -> str:
         """Compact, human-readable summary for UI and final synthesis packets."""
@@ -725,7 +951,9 @@ If no reliable source is found, say "No data available for [X]".
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         picked: list[str] = []
         for ln in lines:
-            if ln.startswith("#") or re.match(r"^(\d+\.|[-*]\s+|[A-ZА-ЯЁ][^|]{0,80}:)", ln):
+            if ln.startswith("#") or re.match(
+                r"^(\d+\.|[-*]\s+|[A-ZА-ЯЁ][^|]{0,80}:)", ln
+            ):
                 picked.append(re.sub(r"\s+", " ", ln))
             if len(" / ".join(picked)) >= limit:
                 break
@@ -747,10 +975,17 @@ If no reliable source is found, say "No data available for [X]".
         This intentionally does not expose the specialist report as the final user answer.
         The raw report is carried only as evidence text for synthesis and is capped.
         """
-        max_chars = int(getattr(self.valves, "SPECIALIST_PACKET_RESULT_MAX_CHARS", 4500))
+        max_chars = int(
+            getattr(self.valves, "SPECIALIST_PACKET_RESULT_MAX_CHARS", 4500)
+        )
         status = "completed"
         lower = str(result_text or "").lower()
-        if "error" in lower or "ошиб" in lower or "failed" in lower or "runtimeerror" in lower:
+        if (
+            "error" in lower
+            or "ошиб" in lower
+            or "failed" in lower
+            or "runtimeerror" in lower
+        ):
             status = "partial_or_errors_reported"
         return {
             "type": "specialist_result_packet",
@@ -775,6 +1010,7 @@ If no reliable source is found, say "No data available for [X]".
         main_result: dict[str, Any],
         specialist_packets: list[dict[str, Any]],
         prepared_sources: list[dict[str, Any]],
+        extra_params: dict[str, Any],
     ) -> list[dict[str, str]]:
         """Build the final report prompt as main_agent's review step.
 
@@ -783,11 +1019,23 @@ If no reliable source is found, say "No data available for [X]".
         This is intentionally separate from the routing loop so that routing
         iteration limits do not become the final answer.
         """
-        max_packet_chars = int(getattr(self.valves, "FINAL_SYNTHESIS_PACKET_MAX_CHARS", 14000))
-        max_history_chars = int(getattr(self.valves, "FINAL_SYNTHESIS_HISTORY_MAX_CHARS", 7000))
+        max_packet_chars = int(
+            getattr(self.valves, "FINAL_SYNTHESIS_PACKET_MAX_CHARS", 14000)
+        )
+        max_history_chars = int(
+            getattr(self.valves, "FINAL_SYNTHESIS_HISTORY_MAX_CHARS", 7000)
+        )
         packet_text = json.dumps(specialist_packets or [], ensure_ascii=False, indent=2)
         packet_text = truncate_text(packet_text, max_packet_chars)
-        history_text = self._format_conversation_excerpt(conversation_messages, max_history_chars)
+        history_text = self._format_conversation_excerpt(
+            conversation_messages, max_history_chars // 2
+        )
+        user_history_text = self._format_dialogue_items(
+            self._get_user_history_dialogue(extra_params), max_history_chars // 2
+        )
+        agents_history_text = self._format_dialogue_items(
+            self._get_agents_history_dialogue(extra_params), max_history_chars
+        )
 
         source_hint = ""
         if prepared_sources:
@@ -797,25 +1045,24 @@ If no reliable source is found, say "No data available for [X]".
                 "either cite the closest provided source or mark the claim as not fully cited."
             )
 
-        system = self._format_prompt(
-            """
+        system = self._format_prompt("""
 You are main_agent, the final orchestrator of a multi-agent geology research pipeline.
 Date: {{CURRENT_DATETIME}}
 Language: always match the user's language.
 
-You have already routed the user's task to specialist agents. Now you must re-read the original user request and the conversation context, then combine specialist_result_packets from kb_agent, gis_agent, and/or web_agent into ONE final user-facing report.
+You have already routed the user's task to specialist agents. Now you must re-read the original user request, user_history_dialogue, agents_history_dialogue, and specialist_result_packets from kb_agent, gis_agent, and/or web_agent, then produce ONE final user-facing report.
 
 Final review rules:
-1. First satisfy the original user request, not the specialist wording. The original user request is authoritative.
-2. Treat specialist packets as evidence reports, not final text. Do NOT paste any specialist report verbatim. Integrate, deduplicate, and reorganize.
-3. Include every specialist that ran. If KB/GIS/Web ran, provide a clearly labeled section or concise finding for it. If a specialist has partial data/errors, state that limitation clearly.
-4. Keep evidence classes separate when relevant: application/registration, project/license, fund/archive materials, GIS, web. Do not merge them into one evidence class.
-5. Quantitative values must be copied exactly from packets/sources. Do not round, convert, or change values unless explicitly shown.
-6. Resolve conflicts explicitly: supported / contradicted / not verified / partially verified.
-7. Cite factual claims with the provided citation numbers only. Do not invent citation numbers.
-8. Produce a clean final report. Do not mention internal packet JSON, routing iterations, or tool loop mechanics.
-""".strip()
-        )
+1. First satisfy the original user request and user_history_dialogue. The original user request is authoritative.
+2. Use agents_history_dialogue to understand what main_agent asked each specialist and what each specialist returned.
+3. Treat specialist packets as evidence reports, not final text. Do NOT paste any specialist report verbatim. Integrate, deduplicate, and reorganize.
+4. Include every specialist that ran. If KB/GIS/Web ran, provide a clearly labeled section or concise finding for it. If a specialist has partial data/errors, state that limitation clearly.
+5. Keep evidence classes separate when relevant: application/registration, project/license, fund/archive materials, GIS, web. Do not merge them into one evidence class.
+6. Quantitative values must be copied exactly from packets/sources. Do not round, convert, or change values unless explicitly shown.
+7. Resolve conflicts explicitly: supported / contradicted / not verified / partially verified.
+8. Cite factual claims with the provided citation numbers only. Do not invent citation numbers.
+9. Produce a clean final report. Do not mention internal packet JSON, routing iterations, or tool loop mechanics.
+""".strip())
         user = (
             f"Original user request (authoritative):\n{user_query}\n\n"
             f"Conversation excerpt for main_agent review:\n{history_text}\n\n"
@@ -823,8 +1070,10 @@ Final review rules:
             f"{source_hint}\n\n"
             "As main_agent, write the final integrated report now. Re-check the original request before structuring the answer."
         )
-        return [{"role": "system", "content": system}, {"role": "user", "content": user}]
-
+        return [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
 
     def _fallback_synthesis_from_packets(
         self,
@@ -841,7 +1090,9 @@ Final review rules:
         lines: list[str] = []
         lines.append("# Интегрированная сводка по результатам агентов")
         lines.append("")
-        lines.append("Финальный синтез LLM не вернул текст, поэтому ниже приведена резервная структурированная сводка по пакетам specialist agents.")
+        lines.append(
+            "Финальный синтез LLM не вернул текст, поэтому ниже приведена резервная структурированная сводка по пакетам specialist agents."
+        )
         lines.append("")
         if not specialist_packets:
             lines.append("No data available for specialist results.")
@@ -852,7 +1103,11 @@ Final review rules:
                 continue
             agent = str(packet.get("agent") or "specialist")
             status = str(packet.get("status") or "unknown")
-            summary = str(packet.get("summary") or packet.get("result_excerpt") or "No summary available.").strip()
+            summary = str(
+                packet.get("summary")
+                or packet.get("result_excerpt")
+                or "No summary available."
+            ).strip()
             lines.append(f"## {agent} — {status}")
             lines.append("")
             if packet.get("task"):
@@ -877,111 +1132,418 @@ Final review rules:
     # ------------------------------------------------------------------
 
     def _make_rest_agent_tools(self) -> dict[str, dict[str, Any]]:
-        async def rest_web_search(query: str, count: int = 5, __user__: Optional[dict[str, Any]] = None, __event_emitter__=None):
+        async def rest_web_search(
+            query: str,
+            count: int = 5,
+            __user__: Optional[dict[str, Any]] = None,
+            __event_emitter__=None,
+        ):
             token = self._rest_resolve_token(__user__)
             results = await self._rest_web_agent(query, token, __event_emitter__)
             return {"results": results[: max(1, int(count))]}
 
-        def c(method: str, path: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        def c(
+            method: str, path: str, payload: Optional[dict[str, Any]] = None
+        ) -> dict[str, Any]:
             return {"method": method, "path": path, "payload": payload or {}}
 
         async def gis_openapi():
-            return await self._rest_gis_request_first([c("GET", "/openapi.json"), c("GET", "/api/openapi.json")])
+            return await self._rest_gis_request_first(
+                [c("GET", "/openapi.json"), c("GET", "/api/openapi.json")]
+            )
 
         async def gis_list_projects():
-            return await self._rest_gis_request_first([c("POST", "/list_projects"), c("GET", "/list_projects"), c("POST", "/projects"), c("GET", "/projects")])
+            return await self._rest_gis_request_first(
+                [
+                    c("POST", "/list_projects"),
+                    c("GET", "/list_projects"),
+                    c("POST", "/projects"),
+                    c("GET", "/projects"),
+                ]
+            )
 
         async def gis_get_project(project_id: str):
             payload = {"project_id": project_id, "id": project_id}
-            return await self._rest_gis_request_first([c("POST", "/get_project", payload), c("POST", "/project", payload), c("GET", f"/projects/{project_id}")])
+            return await self._rest_gis_request_first(
+                [
+                    c("POST", "/get_project", payload),
+                    c("POST", "/project", payload),
+                    c("GET", f"/projects/{project_id}"),
+                ]
+            )
 
         async def gis_get_project_summary(project_id: str):
             payload = {"project_id": project_id, "id": project_id}
-            return await self._rest_gis_request_first([c("POST", "/get_project_summary", payload), c("POST", "/project_summary", payload), c("GET", f"/projects/{project_id}/summary")])
+            return await self._rest_gis_request_first(
+                [
+                    c("POST", "/get_project_summary", payload),
+                    c("POST", "/project_summary", payload),
+                    c("GET", f"/projects/{project_id}/summary"),
+                ]
+            )
 
         async def gis_list_layers(project_id: str):
             payload = {"project_id": project_id, "id": project_id}
-            return await self._rest_gis_request_first([c("POST", "/list_layers", payload), c("POST", "/get_layers", payload), c("POST", "/layers", payload), c("GET", f"/projects/{project_id}/layers")])
+            return await self._rest_gis_request_first(
+                [
+                    c("POST", "/list_layers", payload),
+                    c("POST", "/get_layers", payload),
+                    c("POST", "/layers", payload),
+                    c("GET", f"/projects/{project_id}/layers"),
+                ]
+            )
 
         async def gis_get_layer(project_id: str, layer_id: str):
             payload = {"project_id": project_id, "layer_id": layer_id, "id": layer_id}
-            return await self._rest_gis_request_first([c("POST", "/get_layer", payload), c("POST", "/layer_info", payload), c("GET", f"/projects/{project_id}/layers/{layer_id}")])
+            return await self._rest_gis_request_first(
+                [
+                    c("POST", "/get_layer", payload),
+                    c("POST", "/layer_info", payload),
+                    c("GET", f"/projects/{project_id}/layers/{layer_id}"),
+                ]
+            )
 
-        async def gis_query_layer_features(project_id: str, layer_id: str, where: str = "1=1", limit: int = 50, out_fields: str = "*"):
-            payload = {"project_id": project_id, "layer_id": layer_id, "where": where, "limit": limit, "out_fields": out_fields}
-            return await self._rest_gis_request_first([c("POST", "/query_layer_features", payload), c("POST", "/query_layer", payload), c("POST", "/layer_features", payload), c("GET", f"/projects/{project_id}/layers/{layer_id}/query", payload)])
+        async def gis_query_layer_features(
+            project_id: str,
+            layer_id: str,
+            where: str = "1=1",
+            limit: int = 50,
+            out_fields: str = "*",
+        ):
+            payload = {
+                "project_id": project_id,
+                "layer_id": layer_id,
+                "where": where,
+                "limit": limit,
+                "out_fields": out_fields,
+            }
+            return await self._rest_gis_request_first(
+                [
+                    c("POST", "/query_layer_features", payload),
+                    c("POST", "/query_layer", payload),
+                    c("POST", "/layer_features", payload),
+                    c(
+                        "GET",
+                        f"/projects/{project_id}/layers/{layer_id}/query",
+                        payload,
+                    ),
+                ]
+            )
 
         async def gis_get_feature(project_id: str, layer_id: str, feature_id: str):
-            payload = {"project_id": project_id, "layer_id": layer_id, "feature_id": feature_id, "object_id": feature_id}
-            return await self._rest_gis_request_first([c("POST", "/get_feature", payload), c("POST", "/feature", payload), c("GET", f"/projects/{project_id}/layers/{layer_id}/features/{feature_id}")])
+            payload = {
+                "project_id": project_id,
+                "layer_id": layer_id,
+                "feature_id": feature_id,
+                "object_id": feature_id,
+            }
+            return await self._rest_gis_request_first(
+                [
+                    c("POST", "/get_feature", payload),
+                    c("POST", "/feature", payload),
+                    c(
+                        "GET",
+                        f"/projects/{project_id}/layers/{layer_id}/features/{feature_id}",
+                    ),
+                ]
+            )
 
-        async def gis_get_layer_statistics(project_id: str, layer_id: str, field: Optional[str] = None):
+        async def gis_get_layer_statistics(
+            project_id: str, layer_id: str, field: Optional[str] = None
+        ):
             payload = {"project_id": project_id, "layer_id": layer_id, "field": field}
-            return await self._rest_gis_request_first([c("POST", "/get_layer_statistics", payload), c("POST", "/layer_statistics", payload), c("POST", "/statistics", payload), c("GET", f"/projects/{project_id}/layers/{layer_id}/statistics", payload)])
+            return await self._rest_gis_request_first(
+                [
+                    c("POST", "/get_layer_statistics", payload),
+                    c("POST", "/layer_statistics", payload),
+                    c("POST", "/statistics", payload),
+                    c(
+                        "GET",
+                        f"/projects/{project_id}/layers/{layer_id}/statistics",
+                        payload,
+                    ),
+                ]
+            )
 
-        async def gis_list_attachments(project_id: str, layer_id: Optional[str] = None, feature_id: Optional[str] = None):
-            payload = {"project_id": project_id, "layer_id": layer_id, "feature_id": feature_id}
-            return await self._rest_gis_request_first([c("POST", "/list_attachments", payload), c("POST", "/attachments", payload), c("GET", f"/projects/{project_id}/attachments", payload)])
+        async def gis_list_attachments(
+            project_id: str,
+            layer_id: Optional[str] = None,
+            feature_id: Optional[str] = None,
+        ):
+            payload = {
+                "project_id": project_id,
+                "layer_id": layer_id,
+                "feature_id": feature_id,
+            }
+            return await self._rest_gis_request_first(
+                [
+                    c("POST", "/list_attachments", payload),
+                    c("POST", "/attachments", payload),
+                    c("GET", f"/projects/{project_id}/attachments", payload),
+                ]
+            )
 
-        async def gis_get_attachment(project_id: str, attachment_id: str, layer_id: Optional[str] = None, feature_id: Optional[str] = None):
-            payload = {"project_id": project_id, "attachment_id": attachment_id, "layer_id": layer_id, "feature_id": feature_id}
-            return await self._rest_gis_request_first([c("POST", "/get_attachment", payload), c("POST", "/attachment", payload), c("GET", f"/attachments/{attachment_id}", payload)])
+        async def gis_get_attachment(
+            project_id: str,
+            attachment_id: str,
+            layer_id: Optional[str] = None,
+            feature_id: Optional[str] = None,
+        ):
+            payload = {
+                "project_id": project_id,
+                "attachment_id": attachment_id,
+                "layer_id": layer_id,
+                "feature_id": feature_id,
+            }
+            return await self._rest_gis_request_first(
+                [
+                    c("POST", "/get_attachment", payload),
+                    c("POST", "/attachment", payload),
+                    c("GET", f"/attachments/{attachment_id}", payload),
+                ]
+            )
 
         async def gis_search_projects(query: str):
             payload = {"query": query, "q": query}
             try:
-                return await self._rest_gis_request_first([c("POST", "/search_projects", payload), c("POST", "/find_projects", payload), c("GET", "/projects/search", payload)])
+                return await self._rest_gis_request_first(
+                    [
+                        c("POST", "/search_projects", payload),
+                        c("POST", "/find_projects", payload),
+                        c("GET", "/projects/search", payload),
+                    ]
+                )
             except Exception as exc:
                 projects = await gis_list_projects()
-                return self._filter_gis_projects_locally(projects, query, fallback_error=str(exc))
+                return self._filter_gis_projects_locally(
+                    projects, query, fallback_error=str(exc)
+                )
 
         async def gis_search_layers(project_id: str, query: str):
             payload = {"project_id": project_id, "query": query, "q": query}
             try:
-                return await self._rest_gis_request_first([c("POST", "/search_layers", payload), c("POST", "/find_layers", payload), c("GET", f"/projects/{project_id}/layers/search", payload)])
+                return await self._rest_gis_request_first(
+                    [
+                        c("POST", "/search_layers", payload),
+                        c("POST", "/find_layers", payload),
+                        c("GET", f"/projects/{project_id}/layers/search", payload),
+                    ]
+                )
             except Exception as exc:
                 layers = await gis_list_layers(project_id)
-                return self._filter_gis_layers_locally(layers, project_id, query, fallback_error=str(exc))
+                return self._filter_gis_layers_locally(
+                    layers, project_id, query, fallback_error=str(exc)
+                )
 
         async def gis_get_project_extent(project_id: str):
             payload = {"project_id": project_id, "id": project_id}
-            return await self._rest_gis_request_first([c("POST", "/get_project_extent", payload), c("POST", "/project_extent", payload), c("GET", f"/projects/{project_id}/extent")])
+            return await self._rest_gis_request_first(
+                [
+                    c("POST", "/get_project_extent", payload),
+                    c("POST", "/project_extent", payload),
+                    c("GET", f"/projects/{project_id}/extent"),
+                ]
+            )
 
         async def gis_get_project_metadata(project_id: str):
             payload = {"project_id": project_id, "id": project_id}
-            return await self._rest_gis_request_first([c("POST", "/get_project_metadata", payload), c("POST", "/project_metadata", payload), c("POST", "/metadata", payload), c("GET", f"/projects/{project_id}/metadata")])
+            return await self._rest_gis_request_first(
+                [
+                    c("POST", "/get_project_metadata", payload),
+                    c("POST", "/project_metadata", payload),
+                    c("POST", "/metadata", payload),
+                    c("GET", f"/projects/{project_id}/metadata"),
+                ]
+            )
 
-        async def gis_api_request(endpoint: str, payload: Optional[dict[str, Any]] = None, method: str = "POST"):
-            return await self._rest_gis_request(method.upper(), endpoint, json_body=payload or {})
+        async def gis_api_request(
+            endpoint: str,
+            payload: Optional[dict[str, Any]] = None,
+            method: str = "POST",
+        ):
+            return await self._rest_gis_request(
+                method.upper(), endpoint, json_body=payload or {}
+            )
 
-        def tool(name: str, desc: str, props: dict[str, Any], required: Optional[list[str]], fn):
+        def tool(
+            name: str,
+            desc: str,
+            props: dict[str, Any],
+            required: Optional[list[str]],
+            fn,
+        ):
             schema = {"type": "object", "properties": props}
             if required:
                 schema["required"] = required
-            return {"spec": {"name": name, "description": desc, "parameters": schema}, "callable": fn}
+            return {
+                "spec": {"name": name, "description": desc, "parameters": schema},
+                "callable": fn,
+            }
 
         string = lambda desc: {"type": "string", "description": desc}
-        integer = lambda desc, default=None: {"type": "integer", "description": desc, **({"default": default} if default is not None else {})}
+        integer = lambda desc, default=None: {
+            "type": "integer",
+            "description": desc,
+            **({"default": default} if default is not None else {}),
+        }
         obj = lambda desc: {"type": "object", "description": desc, "default": {}}
 
         return {
-            "rest_web_search": tool("rest_web_search", "Search public web via OpenWebUI REST web-search endpoint.", {"query": string("Web search query."), "count": integer("Maximum returned sources.", 5)}, ["query"], rest_web_search),
-            "gis_openapi": tool("gis_openapi", "Inspect GIS REST OpenAPI schema.", {}, [], gis_openapi),
-            "gis_list_projects": tool("gis_list_projects", "List available GIS/ArcGIS projects.", {}, [], gis_list_projects),
-            "gis_get_project": tool("gis_get_project", "Get project metadata/details by project_id.", {"project_id": string("GIS project id.")}, ["project_id"], gis_get_project),
-            "gis_get_project_summary": tool("gis_get_project_summary", "Get GIS project summary.", {"project_id": string("GIS project id.")}, ["project_id"], gis_get_project_summary),
-            "gis_list_layers": tool("gis_list_layers", "List layers in a GIS project.", {"project_id": string("GIS project id.")}, ["project_id"], gis_list_layers),
-            "gis_get_layer": tool("gis_get_layer", "Get layer metadata/schema.", {"project_id": string("GIS project id."), "layer_id": string("Layer id/name.")}, ["project_id", "layer_id"], gis_get_layer),
-            "gis_query_layer_features": tool("gis_query_layer_features", "Query features/attributes from a GIS layer.", {"project_id": string("GIS project id."), "layer_id": string("Layer id/name."), "where": string("Filter expression."), "limit": integer("Max features.", 50), "out_fields": string("Fields to return.")}, ["project_id", "layer_id"], gis_query_layer_features),
-            "gis_get_feature": tool("gis_get_feature", "Get one GIS feature by id/object id.", {"project_id": string("GIS project id."), "layer_id": string("Layer id/name."), "feature_id": string("Feature/Object id.")}, ["project_id", "layer_id", "feature_id"], gis_get_feature),
-            "gis_get_layer_statistics": tool("gis_get_layer_statistics", "Get statistics for a GIS layer field.", {"project_id": string("GIS project id."), "layer_id": string("Layer id/name."), "field": string("Optional field name.")}, ["project_id", "layer_id"], gis_get_layer_statistics),
-            "gis_list_attachments": tool("gis_list_attachments", "List GIS attachments.", {"project_id": string("GIS project id."), "layer_id": string("Optional layer."), "feature_id": string("Optional feature.")}, ["project_id"], gis_list_attachments),
-            "gis_get_attachment": tool("gis_get_attachment", "Get GIS attachment metadata/content reference.", {"project_id": string("GIS project id."), "attachment_id": string("Attachment id."), "layer_id": string("Optional layer."), "feature_id": string("Optional feature.")}, ["project_id", "attachment_id"], gis_get_attachment),
-            "gis_search_projects": tool("gis_search_projects", "Search GIS projects by name/id/description.", {"query": string("Search query.")}, ["query"], gis_search_projects),
-            "gis_search_layers": tool("gis_search_layers", "Search layers in a GIS project.", {"project_id": string("GIS project id."), "query": string("Layer search query.")}, ["project_id", "query"], gis_search_layers),
-            "gis_get_project_extent": tool("gis_get_project_extent", "Get project spatial extent / bounding box / CRS.", {"project_id": string("GIS project id.")}, ["project_id"], gis_get_project_extent),
-            "gis_get_project_metadata": tool("gis_get_project_metadata", "Get raw project metadata.", {"project_id": string("GIS project id.")}, ["project_id"], gis_get_project_metadata),
-            "gis_api_request": tool("gis_api_request", "Generic GIS REST endpoint call.", {"endpoint": string("Endpoint path."), "payload": obj("JSON payload."), "method": {"type": "string", "enum": ["GET", "POST"], "default": "POST"}}, ["endpoint"], gis_api_request),
+            "rest_web_search": tool(
+                "rest_web_search",
+                "Search public web via OpenWebUI REST web-search endpoint.",
+                {
+                    "query": string("Web search query."),
+                    "count": integer("Maximum returned sources.", 5),
+                },
+                ["query"],
+                rest_web_search,
+            ),
+            "gis_openapi": tool(
+                "gis_openapi", "Inspect GIS REST OpenAPI schema.", {}, [], gis_openapi
+            ),
+            "gis_list_projects": tool(
+                "gis_list_projects",
+                "List available GIS/ArcGIS projects.",
+                {},
+                [],
+                gis_list_projects,
+            ),
+            "gis_get_project": tool(
+                "gis_get_project",
+                "Get project metadata/details by project_id.",
+                {"project_id": string("GIS project id.")},
+                ["project_id"],
+                gis_get_project,
+            ),
+            "gis_get_project_summary": tool(
+                "gis_get_project_summary",
+                "Get GIS project summary.",
+                {"project_id": string("GIS project id.")},
+                ["project_id"],
+                gis_get_project_summary,
+            ),
+            "gis_list_layers": tool(
+                "gis_list_layers",
+                "List layers in a GIS project.",
+                {"project_id": string("GIS project id.")},
+                ["project_id"],
+                gis_list_layers,
+            ),
+            "gis_get_layer": tool(
+                "gis_get_layer",
+                "Get layer metadata/schema.",
+                {
+                    "project_id": string("GIS project id."),
+                    "layer_id": string("Layer id/name."),
+                },
+                ["project_id", "layer_id"],
+                gis_get_layer,
+            ),
+            "gis_query_layer_features": tool(
+                "gis_query_layer_features",
+                "Query features/attributes from a GIS layer.",
+                {
+                    "project_id": string("GIS project id."),
+                    "layer_id": string("Layer id/name."),
+                    "where": string("Filter expression."),
+                    "limit": integer("Max features.", 50),
+                    "out_fields": string("Fields to return."),
+                },
+                ["project_id", "layer_id"],
+                gis_query_layer_features,
+            ),
+            "gis_get_feature": tool(
+                "gis_get_feature",
+                "Get one GIS feature by id/object id.",
+                {
+                    "project_id": string("GIS project id."),
+                    "layer_id": string("Layer id/name."),
+                    "feature_id": string("Feature/Object id."),
+                },
+                ["project_id", "layer_id", "feature_id"],
+                gis_get_feature,
+            ),
+            "gis_get_layer_statistics": tool(
+                "gis_get_layer_statistics",
+                "Get statistics for a GIS layer field.",
+                {
+                    "project_id": string("GIS project id."),
+                    "layer_id": string("Layer id/name."),
+                    "field": string("Optional field name."),
+                },
+                ["project_id", "layer_id"],
+                gis_get_layer_statistics,
+            ),
+            "gis_list_attachments": tool(
+                "gis_list_attachments",
+                "List GIS attachments.",
+                {
+                    "project_id": string("GIS project id."),
+                    "layer_id": string("Optional layer."),
+                    "feature_id": string("Optional feature."),
+                },
+                ["project_id"],
+                gis_list_attachments,
+            ),
+            "gis_get_attachment": tool(
+                "gis_get_attachment",
+                "Get GIS attachment metadata/content reference.",
+                {
+                    "project_id": string("GIS project id."),
+                    "attachment_id": string("Attachment id."),
+                    "layer_id": string("Optional layer."),
+                    "feature_id": string("Optional feature."),
+                },
+                ["project_id", "attachment_id"],
+                gis_get_attachment,
+            ),
+            "gis_search_projects": tool(
+                "gis_search_projects",
+                "Search GIS projects by name/id/description.",
+                {"query": string("Search query.")},
+                ["query"],
+                gis_search_projects,
+            ),
+            "gis_search_layers": tool(
+                "gis_search_layers",
+                "Search layers in a GIS project.",
+                {
+                    "project_id": string("GIS project id."),
+                    "query": string("Layer search query."),
+                },
+                ["project_id", "query"],
+                gis_search_layers,
+            ),
+            "gis_get_project_extent": tool(
+                "gis_get_project_extent",
+                "Get project spatial extent / bounding box / CRS.",
+                {"project_id": string("GIS project id.")},
+                ["project_id"],
+                gis_get_project_extent,
+            ),
+            "gis_get_project_metadata": tool(
+                "gis_get_project_metadata",
+                "Get raw project metadata.",
+                {"project_id": string("GIS project id.")},
+                ["project_id"],
+                gis_get_project_metadata,
+            ),
+            "gis_api_request": tool(
+                "gis_api_request",
+                "Generic GIS REST endpoint call.",
+                {
+                    "endpoint": string("Endpoint path."),
+                    "payload": obj("JSON payload."),
+                    "method": {
+                        "type": "string",
+                        "enum": ["GET", "POST"],
+                        "default": "POST",
+                    },
+                },
+                ["endpoint"],
+                gis_api_request,
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -1011,7 +1573,11 @@ Final review rules:
         executed: dict[str, int] = {}
 
         for iteration in range(1, max(1, max_iterations) + 1):
-            await self._emit(event_emitter, f"🔁 {agent_name} {iteration}/{max_iterations}", done=False)
+            await self._emit(
+                event_emitter,
+                f"🔁 {agent_name} {iteration}/{max_iterations}",
+                done=False,
+            )
             response = await self._external_chat_completion(
                 messages=current_messages,
                 tools_param=tools_param,
@@ -1023,30 +1589,55 @@ Final review rules:
             tool_calls = self._extract_tool_calls(msg)
             if not tool_calls:
                 current_messages.append({"role": "assistant", "content": content})
-                self._append_agent_history_dialogue(agent_name, extra_params, history_input, content)
+                self._append_agent_history_dialogue(
+                    agent_name, extra_params, history_input, content
+                )
                 return {"content": content, "messages": current_messages}
 
-            current_messages.append({"role": "assistant", "content": content or None, "tool_calls": tool_calls})
+            current_messages.append(
+                {
+                    "role": "assistant",
+                    "content": content or None,
+                    "tool_calls": tool_calls,
+                }
+            )
             names = [self._tool_call_name(tc) for tc in tool_calls]
-            await self._emit(event_emitter, f"🧰 {agent_name}: {self._summarize_tool_names(names)}", done=False)
+            await self._emit(
+                event_emitter,
+                f"🧰 {agent_name}: {self._summarize_tool_names(names)}",
+                done=False,
+            )
 
             filtered = []
             for tc in tool_calls:
                 name = self._tool_call_name(tc)
                 args = self._tool_call_args(tc)
-                sig = name + ":" + json.dumps(args, ensure_ascii=False, sort_keys=True)[:500]
+                sig = (
+                    name
+                    + ":"
+                    + json.dumps(args, ensure_ascii=False, sort_keys=True)[:500]
+                )
                 executed[sig] = executed.get(sig, 0) + 1
                 if executed[sig] > 2:
-                    await self._emit(event_emitter, f"⚠️ skipped repeated {name}", done=False)
+                    await self._emit(
+                        event_emitter, f"⚠️ skipped repeated {name}", done=False
+                    )
                     continue
                 filtered.append(tc)
 
             if not filtered:
-                current_messages.append({"role": "user", "content": "Repeated tool calls were skipped. Provide the best answer from evidence gathered so far."})
+                current_messages.append(
+                    {
+                        "role": "user",
+                        "content": "Repeated tool calls were skipped. Provide the best answer from evidence gathered so far.",
+                    }
+                )
                 continue
 
             for tc in filtered:
-                result = await self._execute_tool_call(tc, tools_dict, extra_params, event_emitter)
+                result = await self._execute_tool_call(
+                    tc, tools_dict, extra_params, event_emitter
+                )
                 current_messages.append(
                     {
                         "role": "tool",
@@ -1056,21 +1647,44 @@ Final review rules:
                 )
 
         if agent_name == "main_agent":
-            content = (
-                "Main agent routing iterations reached. Specialist result packets have been collected; "
-                "the dedicated final synthesis step will now integrate them."
-            )
+            content = "Routing completed; final synthesis required."
             current_messages.append({"role": "assistant", "content": content})
-            self._append_agent_history_dialogue(agent_name, extra_params, history_input, content)
-            return {"content": content, "messages": current_messages}
+            self._append_agents_history_dialogue(
+                extra_params,
+                {
+                    "type": "routing_complete",
+                    "from": "main_agent",
+                    "to": "final_synthesis",
+                    "summary": "Main routing iterations ended; specialist packets will be integrated by final review.",
+                },
+            )
+            return {
+                "kind": "final_synthesis_required",
+                "content": "",
+                "messages": current_messages,
+                "specialist_packets": extra_params.get("__specialist_packets__", []),
+            }
 
-        current_messages.append({"role": "user", "content": "Maximum iterations reached. Provide a concise specialist result packet-style report from evidence gathered so far."})
+        current_messages.append(
+            {
+                "role": "user",
+                "content": "Maximum iterations reached. Provide a concise specialist result packet-style report from evidence gathered so far.",
+            }
+        )
         content = await self._final_without_tools(current_messages)
         current_messages.append({"role": "assistant", "content": content})
-        self._append_agent_history_dialogue(agent_name, extra_params, history_input, content)
+        self._append_agent_history_dialogue(
+            agent_name, extra_params, history_input, content
+        )
         return {"content": content, "messages": current_messages}
 
-    async def _execute_tool_call(self, tc: dict[str, Any], tools_dict: dict[str, Any], extra_params: dict[str, Any], event_emitter) -> dict[str, Any]:
+    async def _execute_tool_call(
+        self,
+        tc: dict[str, Any],
+        tools_dict: dict[str, Any],
+        extra_params: dict[str, Any],
+        event_emitter,
+    ) -> dict[str, Any]:
         tool_call_id = self._tool_call_id(tc)
         tool_name = self._tool_call_name(tc)
         args = self._tool_call_args(tc)
@@ -1079,24 +1693,37 @@ Final review rules:
         tool_key = aliases.get(tool_name, tool_name)
         tool = tools_dict.get(tool_key)
         if not tool:
-            return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": f"Tool {tool_name!r} not found"}
+            return {
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "content": f"Tool {tool_name!r} not found",
+            }
 
         args, kb_note = self._prepare_kb_tool_args(tool_name, args, tool, extra_params)
         if kb_note:
             await self._emit_kb_note(event_emitter, kb_note)
 
         if self._show_tool_start(tool_name):
-            await self._emit(event_emitter, self._format_tool_start(tool_name, args), done=False)
+            await self._emit(
+                event_emitter, self._format_tool_start(tool_name, args), done=False
+            )
         try:
             if tool.get("direct"):
                 event_call = extra_params.get("__event_call__")
                 if not callable(event_call):
-                    raise RuntimeError(f"Direct tool {tool_name} requires __event_call__")
+                    raise RuntimeError(
+                        f"Direct tool {tool_name} requires __event_call__"
+                    )
                 result = await self._maybe_await(
                     event_call(
                         {
                             "type": "execute:tool",
-                            "data": {"id": tool_call_id or str(uuid.uuid4()), "name": tool_name, "params": args, "server": tool.get("server", {})},
+                            "data": {
+                                "id": tool_call_id or str(uuid.uuid4()),
+                                "name": tool_name,
+                                "params": args,
+                                "server": tool.get("server", {}),
+                            },
                         }
                     )
                 )
@@ -1107,14 +1734,29 @@ Final review rules:
                 try:
                     from open_webui.utils.tools import get_updated_tool_function
 
-                    fn = await self._maybe_await(get_updated_tool_function(function=fn, extra_params=extra_params))
+                    fn = await self._maybe_await(
+                        get_updated_tool_function(
+                            function=fn, extra_params=extra_params
+                        )
+                    )
                 except Exception as exc:
-                    self._debug("get_updated_tool_function_failed", f"{type(exc).__name__}: {exc}")
+                    self._debug(
+                        "get_updated_tool_function_failed",
+                        f"{type(exc).__name__}: {exc}",
+                    )
 
                 spec = tool.get("spec") or {}
-                props = ((spec.get("parameters") or {}).get("properties") or {}) if isinstance(spec, dict) else {}
-                clean_args = {k: v for k, v in (args or {}).items() if not props or k in props}
-                result = await self._call_function_with_supported_args(fn, clean_args, extra_params)
+                props = (
+                    ((spec.get("parameters") or {}).get("properties") or {})
+                    if isinstance(spec, dict)
+                    else {}
+                )
+                clean_args = {
+                    k: v for k, v in (args or {}).items() if not props or k in props
+                }
+                result = await self._call_function_with_supported_args(
+                    fn, clean_args, extra_params
+                )
 
             text = self._stringify(result)
             if self._is_kb_file_search_tool_name(tool_name, tool):
@@ -1124,19 +1766,42 @@ Final review rules:
             if tool_name not in {"kb_agent", "gis_agent", "web_agent"}:
                 self._collect_sources(tool_name, args, result, text, extra_params)
             if self._show_tool_finish(tool_name):
-                await self._emit(event_emitter, f"✅ {tool_name} done ({time.time() - started:.1f}s)", done=False)
-            return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": text}
+                await self._emit(
+                    event_emitter,
+                    f"✅ {tool_name} done ({time.time() - started:.1f}s)",
+                    done=False,
+                )
+            return {
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "content": text,
+            }
         except Exception as exc:
             err_type = type(exc).__name__
-            err_text = truncate_text(str(exc), int(getattr(self.valves, "UI_ERROR_MAX_CHARS", 900)))
-            self._debug("tool_failed", {"tool": tool_name, "error": f"{err_type}: {err_text}"})
+            err_text = truncate_text(
+                str(exc), int(getattr(self.valves, "UI_ERROR_MAX_CHARS", 900))
+            )
+            self._debug(
+                "tool_failed", {"tool": tool_name, "error": f"{err_type}: {err_text}"}
+            )
             if err_text:
-                await self._emit(event_emitter, f"❌ {tool_name} failed: {err_type} — {err_text}", done=False)
+                await self._emit(
+                    event_emitter,
+                    f"❌ {tool_name} failed: {err_type} — {err_text}",
+                    done=False,
+                )
             else:
-                await self._emit(event_emitter, f"❌ {tool_name} failed: {err_type}", done=False)
-            full_error = f"Error executing {tool_name}: {err_type}" + (f": {err_text}" if err_text else "")
-            return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": full_error}
-
+                await self._emit(
+                    event_emitter, f"❌ {tool_name} failed: {err_type}", done=False
+                )
+            full_error = f"Error executing {tool_name}: {err_type}" + (
+                f": {err_text}" if err_text else ""
+            )
+            return {
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "content": full_error,
+            }
 
     # ------------------------------------------------------------------
     # KB scoping helpers
@@ -1163,10 +1828,24 @@ Final review rules:
 
     def _kb_scope_arg_keys(self) -> tuple[str, ...]:
         return (
-            "knowledge_id", "knowledge_ids", "knowledge_base_id", "knowledge_base_ids",
-            "collection_id", "collection_ids", "collection_name", "collection_names",
-            "database_id", "database_ids", "db_id", "db_ids", "kb_id", "kb_ids",
-            "file_id", "file_ids", "document_id", "document_ids",
+            "knowledge_id",
+            "knowledge_ids",
+            "knowledge_base_id",
+            "knowledge_base_ids",
+            "collection_id",
+            "collection_ids",
+            "collection_name",
+            "collection_names",
+            "database_id",
+            "database_ids",
+            "db_id",
+            "db_ids",
+            "kb_id",
+            "kb_ids",
+            "file_id",
+            "file_ids",
+            "document_id",
+            "document_ids",
         )
 
     def _has_kb_scope_args(self, args: dict[str, Any]) -> bool:
@@ -1176,7 +1855,9 @@ Final review rules:
                 return True
         return False
 
-    def _limit_kb_count(self, args: dict[str, Any], max_count: int) -> tuple[dict[str, Any], bool]:
+    def _limit_kb_count(
+        self, args: dict[str, Any], max_count: int
+    ) -> tuple[dict[str, Any], bool]:
         if not isinstance(args, dict):
             return {}, False
         out = dict(args)
@@ -1193,25 +1874,43 @@ Final review rules:
                 changed = True
         return out, changed
 
-    def _prepare_kb_tool_args(self, tool_name: str, args: dict[str, Any], tool: Any, extra_params: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    def _prepare_kb_tool_args(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        tool: Any,
+        extra_params: dict[str, Any],
+    ) -> tuple[dict[str, Any], str]:
         out = dict(args or {})
         notes: list[str] = []
         if self._is_kb_file_search_tool_name(tool_name, tool):
-            out, changed = self._limit_kb_count(out, int(getattr(self.valves, "KB_SEARCH_FILES_MAX_COUNT", 5)))
+            out, changed = self._limit_kb_count(
+                out, int(getattr(self.valves, "KB_SEARCH_FILES_MAX_COUNT", 5))
+            )
             if changed:
-                notes.append(f"reduced file-search count→{getattr(self.valves, 'KB_SEARCH_FILES_MAX_COUNT', 5)}")
+                notes.append(
+                    f"reduced file-search count→{getattr(self.valves, 'KB_SEARCH_FILES_MAX_COUNT', 5)}"
+                )
 
         if self._is_kb_query_tool_name(tool_name, tool):
-            out, changed = self._limit_kb_count(out, int(getattr(self.valves, "KB_QUERY_MAX_COUNT", 5)))
+            out, changed = self._limit_kb_count(
+                out, int(getattr(self.valves, "KB_QUERY_MAX_COUNT", 5))
+            )
             if changed:
-                notes.append(f"reduced query count→{getattr(self.valves, 'KB_QUERY_MAX_COUNT', 5)}")
-            if getattr(self.valves, "KB_AUTO_SCOPE_QUERY_FROM_FILE_SEARCH", True) and not self._has_kb_scope_args(out):
+                notes.append(
+                    f"reduced query count→{getattr(self.valves, 'KB_QUERY_MAX_COUNT', 5)}"
+                )
+            if getattr(
+                self.valves, "KB_AUTO_SCOPE_QUERY_FROM_FILE_SEARCH", True
+            ) and not self._has_kb_scope_args(out):
                 injected = self._inject_last_kb_search_scope(out, tool, extra_params)
                 if injected:
                     notes.append(injected)
         return out, " | ".join(notes)
 
-    def _inject_last_kb_search_scope(self, args: dict[str, Any], tool: Any, extra_params: dict[str, Any]) -> str:
+    def _inject_last_kb_search_scope(
+        self, args: dict[str, Any], tool: Any, extra_params: dict[str, Any]
+    ) -> str:
         scope = extra_params.get("__last_kb_file_search_scope__") or {}
         if not isinstance(scope, dict):
             return ""
@@ -1219,8 +1918,12 @@ Final review rules:
         if not props:
             return ""
 
-        knowledge_ids = list(scope.get("knowledge_ids") or [])[: int(getattr(self.valves, "KB_AUTO_SCOPE_MAX_KNOWLEDGE_IDS", 3))]
-        file_ids = list(scope.get("file_ids") or [])[: int(getattr(self.valves, "KB_AUTO_SCOPE_MAX_FILE_IDS", 8))]
+        knowledge_ids = list(scope.get("knowledge_ids") or [])[
+            : int(getattr(self.valves, "KB_AUTO_SCOPE_MAX_KNOWLEDGE_IDS", 3))
+        ]
+        file_ids = list(scope.get("file_ids") or [])[
+            : int(getattr(self.valves, "KB_AUTO_SCOPE_MAX_FILE_IDS", 8))
+        ]
 
         injected: list[str] = []
         if file_ids:
@@ -1271,7 +1974,9 @@ Final review rules:
 
         return "scoped query: " + ", ".join(injected) if injected else ""
 
-    def _remember_kb_file_search_scope(self, raw: Any, extra_params: dict[str, Any]) -> str:
+    def _remember_kb_file_search_scope(
+        self, raw: Any, extra_params: dict[str, Any]
+    ) -> str:
         parsed = raw
         if isinstance(parsed, str):
             try:
@@ -1299,14 +2004,34 @@ Final review rules:
             if not isinstance(obj, dict):
                 return
 
-            has_file_context = any(k in obj for k in ("filename", "file_name", "name", "source", "knowledge_id", "knowledge_name"))
-            for key in ("knowledge_id", "knowledge_base_id", "collection_id", "database_id", "kb_id"):
+            has_file_context = any(
+                k in obj
+                for k in (
+                    "filename",
+                    "file_name",
+                    "name",
+                    "source",
+                    "knowledge_id",
+                    "knowledge_name",
+                )
+            )
+            for key in (
+                "knowledge_id",
+                "knowledge_base_id",
+                "collection_id",
+                "database_id",
+                "kb_id",
+            ):
                 if obj.get(key):
                     add_unique(knowledge_ids, obj.get(key))
             for key in ("file_id", "document_id"):
                 if obj.get(key):
                     add_unique(file_ids, obj.get(key))
-            if has_file_context and obj.get("id") and not str(obj.get("id")).startswith("http"):
+            if (
+                has_file_context
+                and obj.get("id")
+                and not str(obj.get("id")).startswith("http")
+            ):
                 add_unique(file_ids, obj.get("id"))
             for key in ("filename", "file_name", "name", "source", "document_name"):
                 if obj.get(key):
@@ -1315,7 +2040,15 @@ Final review rules:
                 if obj.get(key):
                     add_unique(knowledge_names, obj.get(key))
 
-            for key in ("results", "files", "items", "data", "documents", "sources", "metadata"):
+            for key in (
+                "results",
+                "files",
+                "items",
+                "data",
+                "documents",
+                "sources",
+                "metadata",
+            ):
                 if key in obj:
                     walk(obj.get(key), depth + 1)
 
@@ -1338,11 +2071,68 @@ Final review rules:
 
     def _explicit_specialist_scope(self, query: str) -> Optional[str]:
         q = (query or "").lower()
-        only_markers = ["только", "исключительно", "лишь", "only", "just", "只", "仅", "只用", "仅使用"]
+        only_markers = [
+            "только",
+            "исключительно",
+            "лишь",
+            "only",
+            "just",
+            "只",
+            "仅",
+            "只用",
+            "仅使用",
+        ]
         has_only = any(x in q for x in only_markers)
-        has_kb = any(x in q for x in ["баз", "бз", "knowledge", "kb", "фонд", "документ", "заявк", "заявка", "知识库", "文档", "资料库"])
-        has_gis = any(x in q for x in ["gis", "гис", "arcgis", "карта", "слой", "слои", "координат", "data cube", "study card", "地图", "图层", "空间", "坐标"])
-        has_web = any(x in q for x in ["web", "internet", "интернет", "веб", "google", "гугл", "public", "current", "网页", "互联网", "联网"])
+        has_kb = any(
+            x in q
+            for x in [
+                "баз",
+                "бз",
+                "knowledge",
+                "kb",
+                "фонд",
+                "документ",
+                "заявк",
+                "заявка",
+                "知识库",
+                "文档",
+                "资料库",
+            ]
+        )
+        has_gis = any(
+            x in q
+            for x in [
+                "gis",
+                "гис",
+                "arcgis",
+                "карта",
+                "слой",
+                "слои",
+                "координат",
+                "data cube",
+                "study card",
+                "地图",
+                "图层",
+                "空间",
+                "坐标",
+            ]
+        )
+        has_web = any(
+            x in q
+            for x in [
+                "web",
+                "internet",
+                "интернет",
+                "веб",
+                "google",
+                "гугл",
+                "public",
+                "current",
+                "网页",
+                "互联网",
+                "联网",
+            ]
+        )
 
         if has_only and has_kb and not has_gis and not has_web:
             return "kb"
@@ -1357,15 +2147,39 @@ Final review rules:
         spec = tool.get("spec") if isinstance(tool, dict) else None
         if isinstance(spec, dict) and spec.get("name"):
             n += " " + str(spec.get("name")).lower()
-        return any(x in n for x in ["knowledge", "query_knowledge", "search_knowledge", "list_knowledge", "view_knowledge", "view_file"])
+        return any(
+            x in n
+            for x in [
+                "knowledge",
+                "query_knowledge",
+                "search_knowledge",
+                "list_knowledge",
+                "view_knowledge",
+                "view_file",
+            ]
+        )
 
     def _is_gis_tool_name(self, name: str) -> bool:
         n = str(name or "").lower()
-        return any(x in n for x in ["gis", "arcgis", "map", "layer", "project", "datacube", "data_cube"])
+        return any(
+            x in n
+            for x in [
+                "gis",
+                "arcgis",
+                "map",
+                "layer",
+                "project",
+                "datacube",
+                "data_cube",
+            ]
+        )
 
     def _is_web_tool_name(self, name: str) -> bool:
         n = str(name or "").lower()
-        return any(x in n for x in ["web", "search_web", "web_search", "rest_web", "fetch_url", "url"])
+        return any(
+            x in n
+            for x in ["web", "search_web", "web_search", "rest_web", "fetch_url", "url"]
+        )
 
     # ------------------------------------------------------------------
     # REST helpers internals
@@ -1375,33 +2189,68 @@ Final review rules:
         if self.valves.OWUI_SERVICE_TOKEN:
             return str(self.valves.OWUI_SERVICE_TOKEN).strip()
         if isinstance(user, dict):
-            return str(user.get("token") or user.get("api_key") or user.get("access_token") or "").strip()
+            return str(
+                user.get("token")
+                or user.get("api_key")
+                or user.get("access_token")
+                or ""
+            ).strip()
         return ""
 
-    async def _rest_web_agent(self, query: str, token: str, event_emitter=None) -> list[dict[str, Any]]:
+    async def _rest_web_agent(
+        self, query: str, token: str, event_emitter=None
+    ) -> list[dict[str, Any]]:
         await self._emit(event_emitter, "🌐 REST Web Agent started", done=False)
         if not token:
-            await self._emit(event_emitter, "⚠️ REST Web Agent: OWUI_SERVICE_TOKEN is empty", done=False)
+            await self._emit(
+                event_emitter,
+                "⚠️ REST Web Agent: OWUI_SERVICE_TOKEN is empty",
+                done=False,
+            )
             return []
         if not self.valves.OWUI_BASE_URL.strip():
-            await self._emit(event_emitter, "⚠️ REST Web Agent: OWUI_BASE_URL is empty", done=False)
+            await self._emit(
+                event_emitter, "⚠️ REST Web Agent: OWUI_BASE_URL is empty", done=False
+            )
             return []
-        endpoint = str(getattr(self.valves, "REST_PREFLIGHT_WEB_ENDPOINT", "/api/v1/retrieval/process/web/search"))
-        data = await self._rest_owui_request("POST", endpoint, token=token, json_body={"queries": [query]})
+        endpoint = str(
+            getattr(
+                self.valves,
+                "REST_PREFLIGHT_WEB_ENDPOINT",
+                "/api/v1/retrieval/process/web/search",
+            )
+        )
+        data = await self._rest_owui_request(
+            "POST", endpoint, token=token, json_body={"queries": [query]}
+        )
         results = self._rest_normalize_web_results(data)
-        await self._emit(event_emitter, f"✅ REST Web Agent finished: {len(results)} source(s)", done=False)
+        await self._emit(
+            event_emitter,
+            f"✅ REST Web Agent finished: {len(results)} source(s)",
+            done=False,
+        )
         return results[:10]
 
-    async def _rest_owui_request(self, method: str, path: str, token: str, json_body: Optional[dict[str, Any]] = None) -> Any:
+    async def _rest_owui_request(
+        self,
+        method: str,
+        path: str,
+        token: str,
+        json_body: Optional[dict[str, Any]] = None,
+    ) -> Any:
         base = self.valves.OWUI_BASE_URL.rstrip("/")
         url = f"{base}{path if path.startswith('/') else '/' + path}"
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.request(method.upper(), url, headers=headers, json=json_body)
+            resp = await client.request(
+                method.upper(), url, headers=headers, json=json_body
+            )
             if resp.status_code >= 400:
-                raise RuntimeError(f"OWUI REST HTTP {resp.status_code}: {truncate_text(resp.text, 800)}")
+                raise RuntimeError(
+                    f"OWUI REST HTTP {resp.status_code}: {truncate_text(resp.text, 800)}"
+                )
             if not resp.content:
                 return {}
             try:
@@ -1409,7 +2258,9 @@ Final review rules:
             except Exception:
                 return resp.text
 
-    async def _rest_gis_request(self, method: str, path: str, json_body: Optional[dict[str, Any]] = None) -> Any:
+    async def _rest_gis_request(
+        self, method: str, path: str, json_body: Optional[dict[str, Any]] = None
+    ) -> Any:
         base = self.valves.GIS_BASE_URL.rstrip("/")
         url = f"{base}{path if path.startswith('/') else '/' + path}"
         async with httpx.AsyncClient(timeout=60.0) as client:
@@ -1418,7 +2269,9 @@ Final review rules:
             else:
                 resp = await client.request(method.upper(), url, json=json_body or {})
             if resp.status_code >= 400:
-                raise RuntimeError(f"GIS REST HTTP {resp.status_code}: {truncate_text(resp.text, 800)}")
+                raise RuntimeError(
+                    f"GIS REST HTTP {resp.status_code}: {truncate_text(resp.text, 800)}"
+                )
             try:
                 return resp.json() if resp.content else {}
             except Exception:
@@ -1433,18 +2286,43 @@ Final review rules:
             try:
                 return await self._rest_gis_request(method, path, json_body=payload)
             except Exception as exc:
-                errors.append(f"{method} {path}: {type(exc).__name__}: {truncate_text(exc, 180)}")
-        raise RuntimeError("All GIS endpoint candidates failed: " + " | ".join(errors[:6]))
+                errors.append(
+                    f"{method} {path}: {type(exc).__name__}: {truncate_text(exc, 180)}"
+                )
+        raise RuntimeError(
+            "All GIS endpoint candidates failed: " + " | ".join(errors[:6])
+        )
 
-    def _filter_gis_projects_locally(self, data: Any, query: str, fallback_error: str = "") -> dict[str, Any]:
-        projects = self._items_from_container(data, keys=("projects", "items", "results", "data"))
+    def _filter_gis_projects_locally(
+        self, data: Any, query: str, fallback_error: str = ""
+    ) -> dict[str, Any]:
+        projects = self._items_from_container(
+            data, keys=("projects", "items", "results", "data")
+        )
         matched = self._filter_items_locally(projects, query)
-        return {"query": query, "matched_projects": matched, "all_projects_count": len(projects), "available_projects": projects, "fallback_error": truncate_text(fallback_error, 500)}
+        return {
+            "query": query,
+            "matched_projects": matched,
+            "all_projects_count": len(projects),
+            "available_projects": projects,
+            "fallback_error": truncate_text(fallback_error, 500),
+        }
 
-    def _filter_gis_layers_locally(self, data: Any, project_id: str, query: str, fallback_error: str = "") -> dict[str, Any]:
-        layers = self._items_from_container(data, keys=("layers", "items", "results", "data"))
+    def _filter_gis_layers_locally(
+        self, data: Any, project_id: str, query: str, fallback_error: str = ""
+    ) -> dict[str, Any]:
+        layers = self._items_from_container(
+            data, keys=("layers", "items", "results", "data")
+        )
         matched = self._filter_items_locally(layers, query)
-        return {"project_id": project_id, "query": query, "matched_layers": matched, "all_layers_count": len(layers), "available_layers": layers, "fallback_error": truncate_text(fallback_error, 500)}
+        return {
+            "project_id": project_id,
+            "query": query,
+            "matched_layers": matched,
+            "all_layers_count": len(layers),
+            "available_layers": layers,
+            "fallback_error": truncate_text(fallback_error, 500),
+        }
 
     def _items_from_container(self, data: Any, keys: Sequence[str]) -> list[Any]:
         if isinstance(data, dict):
@@ -1460,7 +2338,11 @@ Final review rules:
         qtokens = {t for t in qnorm.split() if len(t) >= 4}
         scored = []
         for item in items or []:
-            blob = json.dumps(item, ensure_ascii=False) if isinstance(item, (dict, list)) else str(item)
+            blob = (
+                json.dumps(item, ensure_ascii=False)
+                if isinstance(item, (dict, list))
+                else str(item)
+            )
             bnorm = self._normalize_search_text(blob)
             btokens = set(bnorm.split())
             score = 0
@@ -1476,7 +2358,40 @@ Final review rules:
 
     def _normalize_search_text(self, text: str) -> str:
         t = str(text or "").lower().replace("ё", "е")
-        table = {"а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h", "ц": "c", "ч": "ch", "ш": "sh", "щ": "sch", "ы": "y", "э": "e", "ю": "yu", "я": "ya", "ь": "", "ъ": ""}
+        table = {
+            "а": "a",
+            "б": "b",
+            "в": "v",
+            "г": "g",
+            "д": "d",
+            "е": "e",
+            "ж": "zh",
+            "з": "z",
+            "и": "i",
+            "й": "y",
+            "к": "k",
+            "л": "l",
+            "м": "m",
+            "н": "n",
+            "о": "o",
+            "п": "p",
+            "р": "r",
+            "с": "s",
+            "т": "t",
+            "у": "u",
+            "ф": "f",
+            "х": "h",
+            "ц": "c",
+            "ч": "ch",
+            "ш": "sh",
+            "щ": "sch",
+            "ы": "y",
+            "э": "e",
+            "ю": "yu",
+            "я": "ya",
+            "ь": "",
+            "ъ": "",
+        }
         t = "".join(table.get(ch, ch) for ch in t)
         t = re.sub(r"[^a-z0-9а-я]+", " ", t)
         t = re.sub(r"\s+", " ", t).strip()
@@ -1499,11 +2414,24 @@ Final review rules:
             if isinstance(item, dict):
                 url = item.get("url") or item.get("link") or item.get("source") or ""
                 title = item.get("title") or item.get("name") or url or "web result"
-                content = item.get("content") or item.get("snippet") or item.get("text") or item.get("description") or self._stringify(item)
+                content = (
+                    item.get("content")
+                    or item.get("snippet")
+                    or item.get("text")
+                    or item.get("description")
+                    or self._stringify(item)
+                )
                 key = url or title + str(content)[:80]
                 if key not in seen:
                     seen.add(key)
-                    out.append({"source": title, "url": url, "content": str(content)[:5000], "metadata": item})
+                    out.append(
+                        {
+                            "source": title,
+                            "url": url,
+                            "content": str(content)[:5000],
+                            "metadata": item,
+                        }
+                    )
             elif item:
                 text = str(item)
                 key = text[:120]
@@ -1532,28 +2460,63 @@ Final review rules:
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
 
-    async def _external_chat_completion(self, *, messages: list[dict[str, Any]], tools_param: Optional[list[dict[str, Any]]], use_tools: bool, max_tokens: int) -> dict[str, Any]:
+    async def _external_chat_completion(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools_param: Optional[list[dict[str, Any]]],
+        use_tools: bool,
+        max_tokens: int,
+    ) -> dict[str, Any]:
         messages = self._normalize_messages_for_provider(messages)
         base = self.valves.LLM_BASE_URL.rstrip("/")
-        payload: dict[str, Any] = {"model": self.valves.LLM_MODEL, "messages": messages, "temperature": self.valves.LLM_TEMPERATURE, "max_tokens": max_tokens}
+        payload: dict[str, Any] = {
+            "model": self.valves.LLM_MODEL,
+            "messages": messages,
+            "temperature": self.valves.LLM_TEMPERATURE,
+            "max_tokens": max_tokens,
+        }
         if use_tools and tools_param:
             payload["tools"] = tools_param
             payload["tool_choice"] = "auto"
-        async with httpx.AsyncClient(timeout=float(self.valves.LLM_TIMEOUT_SECONDS)) as client:
-            resp = await client.post(f"{base}/chat/completions", headers=self._llm_headers(), json=payload)
+        async with httpx.AsyncClient(
+            timeout=float(self.valves.LLM_TIMEOUT_SECONDS)
+        ) as client:
+            resp = await client.post(
+                f"{base}/chat/completions", headers=self._llm_headers(), json=payload
+            )
             if resp.status_code >= 400:
-                raise RuntimeError(f"LLM HTTP {resp.status_code}: {truncate_text(resp.text, 1200)}")
+                raise RuntimeError(
+                    f"LLM HTTP {resp.status_code}: {truncate_text(resp.text, 1200)}"
+                )
             return resp.json()
 
-    async def _external_chat_completion_stream(self, *, messages: list[dict[str, Any]], max_tokens: int):
+    async def _external_chat_completion_stream(
+        self, *, messages: list[dict[str, Any]], max_tokens: int
+    ):
         messages = self._normalize_messages_for_provider(messages)
         base = self.valves.LLM_BASE_URL.rstrip("/")
-        payload = {"model": self.valves.LLM_MODEL, "messages": messages, "temperature": self.valves.LLM_TEMPERATURE, "max_tokens": max_tokens, "stream": True}
-        async with httpx.AsyncClient(timeout=float(self.valves.LLM_TIMEOUT_SECONDS)) as client:
-            async with client.stream("POST", f"{base}/chat/completions", headers=self._llm_headers(), json=payload) as resp:
+        payload = {
+            "model": self.valves.LLM_MODEL,
+            "messages": messages,
+            "temperature": self.valves.LLM_TEMPERATURE,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        async with httpx.AsyncClient(
+            timeout=float(self.valves.LLM_TIMEOUT_SECONDS)
+        ) as client:
+            async with client.stream(
+                "POST",
+                f"{base}/chat/completions",
+                headers=self._llm_headers(),
+                json=payload,
+            ) as resp:
                 if resp.status_code >= 400:
                     body = await resp.aread()
-                    raise RuntimeError(f"LLM stream HTTP {resp.status_code}: {truncate_text(body.decode(errors='replace'), 1200)}")
+                    raise RuntimeError(
+                        f"LLM stream HTTP {resp.status_code}: {truncate_text(body.decode(errors='replace'), 1200)}"
+                    )
                 async for line in resp.aiter_lines():
                     if not line or not line.startswith("data:"):
                         continue
@@ -1568,7 +2531,9 @@ Final review rules:
                     if delta.get("content"):
                         yield delta.get("content")
 
-    async def _final_without_tools(self, messages: list[dict[str, Any]], synthesis: bool = False) -> str:
+    async def _final_without_tools(
+        self, messages: list[dict[str, Any]], synthesis: bool = False
+    ) -> str:
         instruction = (
             "Produce the final integrated synthesis now. Do not call tools, do not output tool markup, "
             "and do not paste specialist reports verbatim."
@@ -1576,10 +2541,19 @@ Final review rules:
             else "Provide the final answer now. Do not call tools and do not output tool markup."
         )
         msgs = [*messages, {"role": "user", "content": instruction}]
-        response = await self._external_chat_completion(messages=msgs, tools_param=None, use_tools=False, max_tokens=int(self.valves.FINAL_MAX_TOKENS))
-        return (self._first_message_from_completion(response).get("content") or "").strip()
+        response = await self._external_chat_completion(
+            messages=msgs,
+            tools_param=None,
+            use_tools=False,
+            max_tokens=int(self.valves.FINAL_MAX_TOKENS),
+        )
+        return (
+            self._first_message_from_completion(response).get("content") or ""
+        ).strip()
 
-    async def _final_without_tools_stream(self, messages: list[dict[str, Any]], synthesis: bool = False):
+    async def _final_without_tools_stream(
+        self, messages: list[dict[str, Any]], synthesis: bool = False
+    ):
         instruction = (
             "Produce the final integrated synthesis now. Do not call tools, do not output tool markup, "
             "and do not paste specialist reports verbatim."
@@ -1587,14 +2561,18 @@ Final review rules:
             else "Provide the final answer now. Do not call tools and do not output tool markup."
         )
         msgs = [*messages, {"role": "user", "content": instruction}]
-        async for chunk in self._external_chat_completion_stream(messages=msgs, max_tokens=int(self.valves.FINAL_MAX_TOKENS)):
+        async for chunk in self._external_chat_completion_stream(
+            messages=msgs, max_tokens=int(self.valves.FINAL_MAX_TOKENS)
+        ):
             yield chunk
 
     # ------------------------------------------------------------------
     # Message/tool utilities
     # ------------------------------------------------------------------
 
-    def _format_conversation_excerpt(self, messages: list[dict[str, Any]], max_chars: int) -> str:
+    def _format_conversation_excerpt(
+        self, messages: list[dict[str, Any]], max_chars: int
+    ) -> str:
         parts: list[str] = []
         for m in messages or []:
             if not isinstance(m, dict):
@@ -1610,12 +2588,20 @@ Final review rules:
                 continue
             parts.append(f"{role}: {truncate_text(content, 1600)}")
         text = "\n\n".join(parts)
-        return truncate_text(text, max_chars) if text else "No prior conversation context available."
+        return (
+            truncate_text(text, max_chars)
+            if text
+            else "No prior conversation context available."
+        )
 
-    def _build_messages_for_agent(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _build_messages_for_agent(
+        self, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         return self._strip_tool_messages(messages)
 
-    def _strip_tool_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _strip_tool_messages(
+        self, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         cleaned = []
         for m in messages or []:
             if not isinstance(m, dict):
@@ -1625,7 +2611,9 @@ Final review rules:
                 cleaned.append({"role": role, "content": m.get("content", "")})
         return cleaned
 
-    def _normalize_messages_for_provider(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _normalize_messages_for_provider(
+        self, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         system_parts = []
         other = []
         for raw in messages or []:
@@ -1644,7 +2632,11 @@ Final review rules:
             if role != "assistant":
                 msg.pop("tool_calls", None)
             other.append(msg)
-        return ([{"role": "system", "content": "\n\n".join(system_parts)}] if system_parts else []) + other
+        return (
+            [{"role": "system", "content": "\n\n".join(system_parts)}]
+            if system_parts
+            else []
+        ) + other
 
     def _build_tool_aliases(self, tools_dict: dict[str, Any]) -> dict[str, str]:
         aliases: dict[str, str] = {}
@@ -1655,7 +2647,9 @@ Final review rules:
                 aliases[str(spec.get("name"))] = str(key)
         return aliases
 
-    def _build_openai_tools_param(self, tools_dict: dict[str, Any]) -> list[dict[str, Any]]:
+    def _build_openai_tools_param(
+        self, tools_dict: dict[str, Any]
+    ) -> list[dict[str, Any]]:
         out = []
         seen_names = set()
         for name, tool in (tools_dict or {}).items():
@@ -1667,10 +2661,21 @@ Final review rules:
             if exposed_name in seen_names:
                 continue
             seen_names.add(exposed_name)
-            out.append({"type": "function", "function": {"name": exposed_name, "description": str(spec.get("description") or name), "parameters": params}})
+            out.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": exposed_name,
+                        "description": str(spec.get("description") or name),
+                        "parameters": params,
+                    },
+                }
+            )
         return out
 
-    def _first_message_from_completion(self, response: dict[str, Any]) -> dict[str, Any]:
+    def _first_message_from_completion(
+        self, response: dict[str, Any]
+    ) -> dict[str, Any]:
         choices = response.get("choices") or []
         if not choices:
             return {}
@@ -1701,7 +2706,9 @@ Final review rules:
                     return {}
         return args if isinstance(args, dict) else {}
 
-    async def _call_function_with_supported_args(self, fn, args: dict[str, Any], extra_params: dict[str, Any]) -> Any:
+    async def _call_function_with_supported_args(
+        self, fn, args: dict[str, Any], extra_params: dict[str, Any]
+    ) -> Any:
         sig = None
         try:
             sig = inspect.signature(fn)
@@ -1724,7 +2731,10 @@ Final review rules:
         return value
 
     def _compact_tool_result(self, value: Any) -> str:
-        return truncate_text(self._stringify(value), int(getattr(self.valves, "TOOL_RESULT_MAX_CHARS", 6000)))
+        return truncate_text(
+            self._stringify(value),
+            int(getattr(self.valves, "TOOL_RESULT_MAX_CHARS", 6000)),
+        )
 
     def _stringify(self, value: Any) -> str:
         if isinstance(value, str):
@@ -1742,13 +2752,22 @@ Final review rules:
 
     def _is_title_generation_task(self, query: str) -> bool:
         q = (query or "").strip().lower()
-        return q in {"title", "generate title"} or ("generate" in q and "title" in q and len(q) < 120)
+        return q in {"title", "generate title"} or (
+            "generate" in q and "title" in q and len(q) < 120
+        )
 
     # ------------------------------------------------------------------
     # Sources/citations
     # ------------------------------------------------------------------
 
-    def _collect_sources(self, tool_name: str, args: dict[str, Any], raw: Any, text: str, extra_params: dict[str, Any]) -> None:
+    def _collect_sources(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        raw: Any,
+        text: str,
+        extra_params: dict[str, Any],
+    ) -> None:
         if not getattr(self.valves, "COLLECT_TOOL_SOURCES", True):
             return
         bucket = extra_params.get("__tool_sources__")
@@ -1769,11 +2788,31 @@ Final review rules:
                 if src:
                     bucket.append(src)
         if not candidates and text and self._source_worthy_tool(tool_name):
-            bucket.append({"tool": tool_name, "title": tool_name + (f" — {truncate_text(query, 80)}" if query else ""), "snippet": truncate_text(text, 500), "url": "", "query": query})
+            bucket.append(
+                {
+                    "tool": tool_name,
+                    "title": tool_name
+                    + (f" — {truncate_text(query, 80)}" if query else ""),
+                    "snippet": truncate_text(text, 500),
+                    "url": "",
+                    "query": query,
+                }
+            )
 
     def _source_worthy_tool(self, name: str) -> bool:
         n = str(name or "").lower()
-        return any(x in n for x in ["knowledge", "view_file", "web", "gis", "arcgis", "layer", "project"])
+        return any(
+            x in n
+            for x in [
+                "knowledge",
+                "view_file",
+                "web",
+                "gis",
+                "arcgis",
+                "layer",
+                "project",
+            ]
+        )
 
     def _walk_source_dicts(self, obj: Any, out: list, depth: int = 0) -> None:
         if depth > 7:
@@ -1783,13 +2822,39 @@ Final review rules:
                 self._walk_source_dicts(x, out, depth + 1)
         elif isinstance(obj, dict):
             keys = {str(k).lower() for k in obj.keys()}
-            if keys & {"title", "name", "source", "filename", "file_name", "document_name", "url", "link", "content", "text", "snippet", "page_content"}:
+            if keys & {
+                "title",
+                "name",
+                "source",
+                "filename",
+                "file_name",
+                "document_name",
+                "url",
+                "link",
+                "content",
+                "text",
+                "snippet",
+                "page_content",
+            }:
                 out.append(obj)
             for k, v in obj.items():
-                if str(k).lower() in {"results", "sources", "citations", "documents", "files", "items", "data", "metadata", "chunks", "records"}:
+                if str(k).lower() in {
+                    "results",
+                    "sources",
+                    "citations",
+                    "documents",
+                    "files",
+                    "items",
+                    "data",
+                    "metadata",
+                    "chunks",
+                    "records",
+                }:
                     self._walk_source_dicts(v, out, depth + 1)
 
-    def _normalize_source(self, item: dict[str, Any], tool_name: str, query: str) -> Optional[dict[str, str]]:
+    def _normalize_source(
+        self, item: dict[str, Any], tool_name: str, query: str
+    ) -> Optional[dict[str, str]]:
         meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
 
         def first(*keys):
@@ -1800,9 +2865,20 @@ Final review rules:
                     return str(meta.get(k))
             return ""
 
-        title = first("title", "name", "source", "filename", "file_name", "document_name", "document", "collection_name")
+        title = first(
+            "title",
+            "name",
+            "source",
+            "filename",
+            "file_name",
+            "document_name",
+            "document",
+            "collection_name",
+        )
         url = first("url", "link", "href", "source_url")
-        snippet = first("content", "text", "snippet", "description", "page_content", "document")
+        snippet = first(
+            "content", "text", "snippet", "description", "page_content", "document"
+        )
         sid = first("id", "file_id", "document_id", "knowledge_id")
         if not title:
             title = url or sid or tool_name
@@ -1814,12 +2890,25 @@ Final review rules:
                     if isinstance(data, dict):
                         title = str(data.get("title") or title)
                         url = str(data.get("url") or data.get("link") or url)
-                        snippet = str(data.get("snippet") or data.get("content") or data.get("text") or "")
+                        snippet = str(
+                            data.get("snippet")
+                            or data.get("content")
+                            or data.get("text")
+                            or ""
+                        )
                 except Exception:
                     pass
-        return {"tool": tool_name, "title": truncate_text(title, 180), "url": url, "snippet": truncate_text(snippet, 800), "query": query}
+        return {
+            "tool": tool_name,
+            "title": truncate_text(title, 180),
+            "url": url,
+            "snippet": truncate_text(snippet, 800),
+            "query": query,
+        }
 
-    def _prepare_sources(self, sources: list[dict[str, Any]], query: str = "") -> list[dict[str, Any]]:
+    def _prepare_sources(
+        self, sources: list[dict[str, Any]], query: str = ""
+    ) -> list[dict[str, Any]]:
         cleaned = []
         for src in sources or []:
             snippet = re.sub(r"\s+", " ", str(src.get("snippet") or "")).strip()
@@ -1834,7 +2923,11 @@ Final review rules:
         seen = set()
         out = []
         for s in cleaned:
-            key = (str(s.get("url") or "").lower(), str(s.get("title") or "").lower(), str(s.get("snippet") or "")[:260].lower())
+            key = (
+                str(s.get("url") or "").lower(),
+                str(s.get("title") or "").lower(),
+                str(s.get("snippet") or "")[:260].lower(),
+            )
             if key in seen:
                 continue
             seen.add(key)
@@ -1844,10 +2937,14 @@ Final review rules:
                 break
         return out
 
-    def _inject_citation_context(self, messages: list[dict[str, Any]], sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _inject_citation_context(
+        self, messages: list[dict[str, Any]], sources: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         if not sources:
             return messages
-        lines = ["Use these citation numbers for inline citations. Cite only claims supported by snippets. Do not create a separate Sources section."]
+        lines = [
+            "Use these citation numbers for inline citations. Cite only claims supported by snippets. Do not create a separate Sources section."
+        ]
         for s in sources:
             line = f"[{s['ref_id']}] {s.get('title', 'Source')}"
             if s.get("snippet"):
@@ -1855,8 +2952,13 @@ Final review rules:
             lines.append(line)
         return [*messages, {"role": "user", "content": "\n".join(lines)}]
 
-    async def _emit_openwebui_citations(self, emitter, sources: list[dict[str, Any]]) -> None:
-        if not getattr(self.valves, "EMIT_OPENWEBUI_CITATION_EVENTS", True) or not emitter:
+    async def _emit_openwebui_citations(
+        self, emitter, sources: list[dict[str, Any]]
+    ) -> None:
+        if (
+            not getattr(self.valves, "EMIT_OPENWEBUI_CITATION_EVENTS", True)
+            or not emitter
+        ):
             return
         for s in sources:
             try:
@@ -1868,8 +2970,12 @@ Final review rules:
                         "type": "citation",
                         "data": {
                             "document": [snippet],
-                            "metadata": [{"source": title, "url": url, "ref_id": s.get("ref_id")}],
-                            "source": {"name": title, "url": url} if url else {"name": title},
+                            "metadata": [
+                                {"source": title, "url": url, "ref_id": s.get("ref_id")}
+                            ],
+                            "source": (
+                                {"name": title, "url": url} if url else {"name": title}
+                            ),
                         },
                     }
                 )
@@ -1901,16 +3007,26 @@ Final review rules:
     # ------------------------------------------------------------------
 
     def _ui_verbose(self) -> bool:
-        return str(getattr(self.valves, "UI_STATUS_MODE", "compact")).lower() == "verbose"
+        return (
+            str(getattr(self.valves, "UI_STATUS_MODE", "compact")).lower() == "verbose"
+        )
 
     def _is_specialist_tool_call_name(self, name: str) -> bool:
         return str(name or "") in {"kb_agent", "gis_agent", "web_agent"}
 
     def _show_tool_start(self, tool_name: str) -> bool:
-        return self._ui_verbose() or self._is_specialist_tool_call_name(tool_name) or bool(getattr(self.valves, "UI_SHOW_UNDERLYING_TOOL_START", False))
+        return (
+            self._ui_verbose()
+            or self._is_specialist_tool_call_name(tool_name)
+            or bool(getattr(self.valves, "UI_SHOW_UNDERLYING_TOOL_START", False))
+        )
 
     def _show_tool_finish(self, tool_name: str) -> bool:
-        return self._ui_verbose() or self._is_specialist_tool_call_name(tool_name) or bool(getattr(self.valves, "UI_SHOW_UNDERLYING_TOOL_FINISH", False))
+        return (
+            self._ui_verbose()
+            or self._is_specialist_tool_call_name(tool_name)
+            or bool(getattr(self.valves, "UI_SHOW_UNDERLYING_TOOL_FINISH", False))
+        )
 
     def _summarize_tool_names(self, names: list[str]) -> str:
         counts: dict[str, int] = {}
@@ -1927,7 +3043,10 @@ Final review rules:
     def _format_tool_start(self, tool_name: str, args: dict[str, Any]) -> str:
         if not args:
             return f"🛠️ {tool_name}"
-        arg_text = truncate_text(json.dumps(args, ensure_ascii=False), int(getattr(self.valves, "UI_TOOL_ARGS_MAX_CHARS", 90)))
+        arg_text = truncate_text(
+            json.dumps(args, ensure_ascii=False),
+            int(getattr(self.valves, "UI_TOOL_ARGS_MAX_CHARS", 90)),
+        )
         return f"🛠️ {tool_name} {arg_text}"
 
     def _next_agent_interaction_id(self, extra_params: dict[str, Any]) -> int:
@@ -1952,23 +3071,37 @@ Final review rules:
         if not getattr(self.valves, "UI_SHOW_AGENT_INTERACTIONS", True):
             return
         agent = self._agent_short_name(agent_name)
-        task_text = truncate_text(task, int(getattr(self.valves, "UI_AGENT_TASK_MAX_CHARS", 320)))
-        parts = [f"📨 #{interaction_id} main_agent → {agent}_agent", f"task: {task_text}"]
+        task_text = truncate_text(
+            task, int(getattr(self.valves, "UI_AGENT_TASK_MAX_CHARS", 320))
+        )
+        parts = [
+            f"📨 #{interaction_id} main_agent → {agent}_agent",
+            f"task: {task_text}",
+        ]
         if constraints:
             parts.append(
                 "constraints: "
-                + truncate_text(constraints, int(getattr(self.valves, "UI_AGENT_CONSTRAINTS_MAX_CHARS", 180)))
+                + truncate_text(
+                    constraints,
+                    int(getattr(self.valves, "UI_AGENT_CONSTRAINTS_MAX_CHARS", 180)),
+                )
             )
         if expected_output and self._ui_verbose():
             parts.append("expected: " + truncate_text(expected_output, 180))
         await self._emit(emitter, " | ".join(parts), done=False)
 
-    async def _emit_agent_return(self, emitter, *, interaction_id: int, agent_name: str, result_text: str) -> None:
+    async def _emit_agent_return(
+        self, emitter, *, interaction_id: int, agent_name: str, result_text: str
+    ) -> None:
         if not getattr(self.valves, "UI_SHOW_AGENT_INTERACTIONS", True):
             return
         agent = self._agent_short_name(agent_name)
         summary = self._summarize_agent_result_for_ui(result_text)
-        await self._emit(emitter, f"📤 #{interaction_id} {agent}_agent → main_agent | result: {summary}", done=False)
+        await self._emit(
+            emitter,
+            f"📤 #{interaction_id} {agent}_agent → main_agent | result: {summary}",
+            done=False,
+        )
 
     def _summarize_agent_result_for_ui(self, text: str) -> str:
         raw = str(text or "").strip()
@@ -1980,7 +3113,9 @@ Final review rules:
         selected: list[str] = []
         for line in lines:
             # Prefer headings and strong summary-like lines.
-            if line.startswith("#") or line.lower().startswith(("вывод", "итог", "summary", "result", "conclusion")):
+            if line.startswith("#") or line.lower().startswith(
+                ("вывод", "итог", "summary", "result", "conclusion")
+            ):
                 selected.append(line.lstrip("# ").strip())
             if len(selected) >= 3:
                 break
@@ -1993,7 +3128,9 @@ Final review rules:
                 if len(selected) >= 2:
                     break
         summary = " / ".join(selected) if selected else raw
-        return truncate_text(summary, int(getattr(self.valves, "UI_AGENT_RESULT_MAX_CHARS", 520)))
+        return truncate_text(
+            summary, int(getattr(self.valves, "UI_AGENT_RESULT_MAX_CHARS", 520))
+        )
 
     async def _emit_kb_note(self, emitter, note: str) -> None:
         text = str(note or "")
@@ -2004,10 +3141,14 @@ Final review rules:
         for chunk in chunks:
             lower = chunk.lower()
             if lower.startswith("reduced"):
-                if self._ui_verbose() or getattr(self.valves, "UI_SHOW_COUNT_REDUCTION_NOTES", False):
+                if self._ui_verbose() or getattr(
+                    self.valves, "UI_SHOW_COUNT_REDUCTION_NOTES", False
+                ):
                     visible.append("⚖️ " + chunk)
             elif lower.startswith("remembered scope"):
-                if self._ui_verbose() or getattr(self.valves, "UI_SHOW_KB_SCOPE_REMEMBER_NOTES", True):
+                if self._ui_verbose() or getattr(
+                    self.valves, "UI_SHOW_KB_SCOPE_REMEMBER_NOTES", True
+                ):
                     visible.append("📌 " + chunk)
             elif lower.startswith("scoped query"):
                 visible.append("🎯 " + chunk)
@@ -2020,7 +3161,9 @@ Final review rules:
         if not getattr(self.valves, "ENABLE_UI_STATUS_EVENTS", True) or not emitter:
             return
         try:
-            await emitter({"type": "status", "data": {"description": description, "done": done}})
+            await emitter(
+                {"type": "status", "data": {"description": description, "done": done}}
+            )
         except Exception as exc:
             self._debug("emit_failed", f"{type(exc).__name__}: {exc}")
 
@@ -2028,7 +3171,9 @@ Final review rules:
         if not getattr(self.valves, "DEBUG_PRINTS", False):
             return
         try:
-            print(f"[pipeline-debug][{time.strftime('%Y-%m-%d %H:%M:%S')}] {label}: {self._stringify(value) if value is not None else ''}")
+            print(
+                f"[pipeline-debug][{time.strftime('%Y-%m-%d %H:%M:%S')}] {label}: {self._stringify(value) if value is not None else ''}"
+            )
         except Exception:
             pass
 
