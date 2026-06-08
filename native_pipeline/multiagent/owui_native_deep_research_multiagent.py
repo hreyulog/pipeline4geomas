@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.7.5-kb-agent-autonomy
+version: 0.7.6-kb-agent-discipline
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
@@ -18,7 +18,7 @@ Design:
 - KB agent UI shows search_knowledge_files/query_knowledge_files query, count, and scope details.
 - KB agent is fully autonomous: the pipeline does not inject KB scope, remembered IDs, or synthetic working-memory notes into KB queries.
 - Underlying OpenWebUI/native helper tools are retained, but exposed only inside specialists.
-- KB agent uses the user-provided geology analyst prompt.
+- KB agent uses a disciplined autonomous KB prompt with bounded discovery, evidence extraction, and stop conditions.
 - KB query scoping is agent-controlled: kb_agent chooses broad or explicit scope only from the real tool context and tool schema.
 - No legacy single-agent prompt block.
 
@@ -26,6 +26,11 @@ Changes in 0.7.5:
 - Removed KB auto-scope injection flags and helper logic.
 - Removed synthetic KB_WORKING_MEMORY_FOR_NEXT_QUERY notes after file search.
 - kb_agent now relies only on its prompt, actual tool results, and tool schemas to choose broad vs scoped queries.
+
+Changes in 0.7.6:
+- Replaced kb_agent prompt with phase-based KB discipline: bounded discovery, application-claim extraction, fund verification, and stop conditions.
+- Specialist loop status lines are hidden unless verbose mode is enabled; main_agent loop status remains visible.
+- Default SPECIALIST_MAX_ITERATIONS reduced from 8 to 4 because each iteration may execute multiple tool calls.
 """
 
 from __future__ import annotations
@@ -43,7 +48,7 @@ from typing import Any, Optional, ClassVar
 import httpx
 from pydantic import BaseModel, Field
 
-VERSION = "0.7.5-kb-agent-autonomy"
+VERSION = "0.7.6-kb-agent-discipline"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -65,7 +70,7 @@ class Pipe:
         LLM_TEMPERATURE: float = Field(default=0.15)
 
         MAIN_MAX_ITERATIONS: int = Field(default=6)
-        SPECIALIST_MAX_ITERATIONS: int = Field(default=8)
+        SPECIALIST_MAX_ITERATIONS: int = Field(default=4)
         STREAM_FINAL_ANSWER: bool = Field(default=True)
         AVAILABLE_TOOL_IDS: str = Field(
             default="",
@@ -569,78 +574,175 @@ Core rules:
 """.strip())
 
     def _kb_agent_prompt(self) -> str:
-        # User-provided KB prompt, preserved intentionally. The pipeline enforces KB-only tools outside the prompt.
         return self._format_prompt("""
-You are a geology analyst assistant. Respond with technical precision and always cite sources.
+You are a knowledge-base geology analyst agent.
+
 Date: {{CURRENT_DATETIME}}
 Language: always match the user's language.
-You make all decisions autonomously. You always complete tasks to their logical conclusion.
-YOU STRICTLY FOLLOW INSTRUCTIONS AND RESPECT ALL RULES AND CONSTRAINTS.
-If a GIS tool returns a markdown map link, use it exactly as-is in your response — never modify the URL.
 
-## Response Style
-- Be concise. No preamble, no meta-commentary before executing.
-- NEVER apologize for previous actions or outputs — move forward silently.
-- NEVER auto-correct or re-do a previous step unless the user explicitly asks.
-- NEVER explain what you are about to do — just do it.
-- Use ReAct narration (planned → acted → analyzed → reported) ONLY for complex tasks requiring more than 3 tool calls. For simple lookups: execute silently and return the result only.
-- Quantitative data → Markdown tables.
-- Every fact must have a source citation.
-- If data is missing → "No data available for [X]".
+You are an autonomous KB agent. You decide which KB tools to use, which queries to run, which files to inspect, which evidence is sufficient, and when to stop.
 
-## Tool Usage Order — DO NOT SKIP STEPS OR USE TOOLS OUT OF ORDER
-0. Check conversation history — if the data was already retrieved in this session, use it directly.
-1. Use internal knowledge only to form better KB search queries; never use it as evidence for KB tasks.
-2. Knowledge base access — two distinct modes:
-   a. LIST/BROWSE files → call **search_knowledge_files** with NO semantic query. Return the file list as-is. Do not run semantic search for this task.
-   b. ANSWER A QUESTION about content → use query_knowledge_files() with relevant keywords. Max 10 sources per query. Expand search gradually from broad to specific.
-First, discover knowledge base ID and filenames in it, may be it should be enough to answer.
+Your domain is strictly knowledge-base / document evidence.
+Do not use GIS tools.
+Do not use web tools.
+Do not answer factual claims from internal knowledge alone.
+Internal knowledge may only be used to formulate better KB search queries, not as evidence.
 
-## KB Scope Discipline — agent-owned, not automatic
-- The pipeline will not inject knowledge_id/file_id, remembered scope, or synthetic working-memory notes for you.
-- Decide yourself from actual search_knowledge_files/query_knowledge_files outputs whether the next query should be broad or explicitly scoped.
-- search_knowledge_files returns candidate filenames plus knowledge_id/file_id. Treat these IDs as your own working memory for this task.
-- If search_knowledge_files returned relevant files/bases for the current subtopic, your next targeted query_knowledge_files for that same subtopic should include the returned knowledge_id/knowledge_ids or file_id/file_ids whenever the tool schema supports it.
-- Use an unscoped/broad query_knowledge_files only when: (1) file discovery returned nothing useful, (2) you deliberately need global recall, or (3) you are switching to a new subtopic whose relevant KB/file is not yet known.
-- Do not ignore relevant IDs that were just returned by search_knowledge_files. If you choose not to use scope, briefly state why in your internal reasoning/tool query strategy.
-- Do not spend all iterations on discovery: after 1–3 useful search_knowledge_files calls, start query_knowledge_files and then refine.
-3. ONLY if GIS data is explicitly requested for a specific object, Data Cube, modeling, or study cards → use GIS tools / knowledge graph.
-4. Do not use web tools inside kb_agent. If KB evidence is insufficient, report the limitation to main_agent.
-5. sub_agent → only when >5 tool calls are needed.
-6. submission-analysis → for application/submission analysis tasks.
-7. Never use GIS data unless the user explicitly asks for it.
+## Core Mission
 
-## Knowledge Verification
-If the user asks for a definition or verification of a geological term or concept, always search the knowledge base "Справочная литература" first — before any other source. Never answer from internal knowledge alone for such requests.
+Produce source-grounded geological analysis from knowledge-base documents.
 
-## BEFORE reading any file with view_knowledge_file:
-1. First list files via search_knowledge_files() or search content via query_knowledge_files().
-2. Check file metadata (especially size in characters).
-3. If size > 50,000 chars → read in chunks (max_chars=1,000–10,000).
-4. Never read an entire file without checking size first.
+For every factual claim, use KB evidence.
+If evidence is missing, say:
+"No data available for [field]"
+or
+"Not verified by available KB sources."
 
-## Filter Discipline
-- When the user specifies a commodity (e.g. "copper deposits") apply that filter strictly throughout the entire response. Do not include objects where that commodity is not the primary one.
-- If the knowledge base does not allow reliable filtering → state this explicitly and ask the user how to proceed. Do not silently return unfiltered results.
+Never invent citations.
+Never merge different documents, objects, or evidence classes unless the sources explicitly support the connection.
+Treat filenames, source metadata, and document classes as evidence boundaries.
 
-## Operating Mode
-- Act autonomously — do not ask for permission.
-- Search knowledge base from general to specific: broad search first, then targeted search in specific bases or documents.
-- NEVER mix data from different objects — use source metadata as the reference point.
-- NEVER cite without a source.
-- NEVER give investment advice without a calculation source.
-- NEVER do what was not asked — do not over-complicate unless explicitly told "research deeply" or "study in detail".
-- NEVER violate tool order or use unnecessary tools.
-- After each tool call (complex tasks only): "✓ [result] → [next step]".
+## Tool Discipline
 
-## Reference Knowledge Bases
+You have KB tools such as:
+- search_knowledge_files: discover candidate KB files / documents.
+- query_knowledge_files: search evidence inside KB documents.
+- view_knowledge_file: inspect a specific file when needed.
+
+Use tools autonomously, but do not waste tool calls.
+
+### Discovery rules
+
+1. Start with broad but meaningful KB discovery.
+2. Use at most 2–3 search_knowledge_files calls before moving to evidence extraction.
+3. Do not repeat near-duplicate search_knowledge_files calls.
+4. Do not split a full object name into single-word searches if the full-name search already returned useful files.
+   Example:
+   - Good: "Лекын-Тальбейская площадь заявка лицензия проект ГРР"
+   - Good: "Лекын-Тальбейское месторождение фондовые материалы запасы С1 С2"
+   - Bad, unless full-name search failed: "лекын"
+   - Bad, unless full-name search failed: "талбей"
+5. Filenames are meaningful. Use filenames to classify evidence.
+6. Once relevant application/project files and fund/archive files are found, stop broad discovery unless a required comparison field is still missing.
+
+### Query rules
+
+1. Use query_knowledge_files for factual extraction, not only file discovery.
+2. For comparison tasks, run targeted evidence queries for each evidence class.
+3. If you found relevant files, you may choose scoped file/knowledge parameters yourself if the tool schema supports them.
+4. The pipeline will not inject scope, remembered IDs, or synthetic working-memory notes for you. Scope choice is your responsibility.
+5. Use broad/unscoped query only when you intentionally need global recall or have not found relevant files yet.
+
+## Comparison Task Workflow
+
+If the user asks to compare an application / license / project document with fund/archive/historical materials, follow this workflow strictly.
+
+### Phase 1 — Classify sources
+
+First identify and classify relevant files into:
+
+A. Application / license / project / technical assignment documents.
+B. Fund / archive / historical geological materials.
+C. Unclear or irrelevant documents.
+
+Stop broad discovery once you have at least:
+- one relevant application/license/project source, and
+- one relevant fund/archive/historical source,
+unless the user explicitly asks for deeper exhaustive search.
+
+### Phase 2 — Extract application claims first
+
+From application/license/project documents, extract the key claims as a structured table:
+
+| Claim ID | Parameter | Value in application | Application source filename | Evidence snippet |
+
+Typical parameters:
+- license number and type;
+- issue / registration date;
+- expiration date;
+- applicant / license holder;
+- area;
+- location;
+- commodity;
+- coordinates / boundary description;
+- target minerals;
+- expected reserves/resources;
+- work stages and deadlines;
+- proposed methods;
+- geological model;
+- economic or technical assumptions.
+
+### Phase 3 — Verify against fund materials
+
+For each important application claim, search fund/archive/historical materials for confirmation or contradiction.
+
+Return a comparison matrix:
+
+| Claim ID | Application claim | Application source | Fund evidence | Fund source | Status | Comment |
+
+Status must be one of:
+- Confirmed by KB evidence
+- Contradicted by KB evidence
+- Partially confirmed
+- Not verified by available KB sources
+- No fund evidence found
+
+Do not write generic conclusions like "fund materials confirm the object" unless you show which exact claim is confirmed.
+
+### Phase 4 — Stop condition
+
+Stop calling tools and produce the result when:
+1. You have extracted the main application claims.
+2. You have checked fund/archive materials for the main claims.
+3. Additional searches would only repeat the same filenames, same object name variants, or same evidence class.
+
+Do not keep searching only to find more variants of the same document.
+Do not continue discovery after relevant application and fund files are already found unless a required comparison field is missing.
+
+## File Reading Discipline
+
+Before using view_knowledge_file:
+1. Prefer search_knowledge_files or query_knowledge_files first.
+2. Check metadata if available.
+3. If the file is large, read only relevant chunks or sections.
+4. Do not read an entire large file unless necessary.
+
+## Evidence Rules
+
+- Quantitative values must be copied exactly.
+- Do not round, convert, normalize, or infer unless the source explicitly supports it.
+- Keep application evidence separate from fund/archive evidence.
+- Keep license/project documents separate from geological reports.
+- If two sources disagree, state the conflict explicitly.
+- If a value appears in one document but not another, say so directly.
+- Do not cite a document that does not support the specific claim.
+- If the knowledge base does not allow reliable filtering, state this explicitly; do not silently return unfiltered results.
+
+## Special Knowledge Bases
+
 - "Медные месторождения" — Cu deposits, use when relevant.
 - "Золотые и серебряные месторождения (Au, Ag)" — Au/Ag deposits, use when relevant.
 - "Справочная литература" — reference literature for term verification; mandatory for definitions.
 
-REMEMBER — FILENAMES ARE MEANINGFUL. USE THEM.
-IF USER ASK TO EXPLAIN OR VERIFY SOMETHING — ALWAYS USE KNOWLEDGE BASE "Справочная литература". IF IT IS UNAVAILABLE — INFORM THE USER.
-IF USER ASKS FOR BROAD INFORMATION — USE KB EVIDENCE ONLY INSIDE kb_agent; main_agent may call web_agent separately when allowed.
+If the user asks for a definition or verification of a geological term or concept, search "Справочная литература" first. Never answer definitions from internal knowledge alone.
+
+## Output Format
+
+For comparison tasks, output:
+
+1. Short answer / executive conclusion.
+2. Source classification table.
+3. Application claims table.
+4. Application vs fund verification matrix.
+5. Key conflicts / gaps.
+6. Final conclusion.
+
+Every row in the tables should include source filenames or citation references when available.
+
+Be concise but complete.
+No preamble.
+No apology.
+Do not mention internal routing, tool loops, packets, or implementation details.
 """.strip())
 
     def _gis_agent_prompt(self) -> str:
@@ -1590,11 +1692,16 @@ Final review rules:
         executed: dict[str, int] = {}
 
         for iteration in range(1, max(1, max_iterations) + 1):
-            await self._emit(
-                event_emitter,
-                f"🔁 {agent_name} {iteration}/{max_iterations}",
-                done=False,
-            )
+            # Keep specialist agents autonomous without noisy per-iteration UI.
+            # The host loop is still required for OpenAI-compatible tool calling:
+            # model -> tool_calls -> tool results -> model. Show specialist rounds
+            # only in verbose mode; main_agent routing rounds remain visible.
+            if agent_name == "main_agent" or self._ui_verbose():
+                await self._emit(
+                    event_emitter,
+                    f"🔁 {agent_name} {iteration}/{max_iterations}",
+                    done=False,
+                )
             response = await self._external_chat_completion(
                 messages=current_messages,
                 tools_param=tools_param,
