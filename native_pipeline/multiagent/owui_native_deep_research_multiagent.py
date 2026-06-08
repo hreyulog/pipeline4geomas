@@ -12,7 +12,7 @@ from typing import Any, Optional, ClassVar
 import httpx
 from pydantic import BaseModel, Field
 
-VERSION = "0.9.2-openwebui-model-specialists-no-delegate-prompts"
+VERSION = "0.9.3-openwebui-model-specialists-system-merge-fix"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -1894,8 +1894,16 @@ Final review rules:
         This is intentionally strict: only provider-supported fields are kept.
         It still preserves assistant tool_calls and tool_call_id for the live
         router loop, while dropping OpenWebUI UI/history metadata.
+
+        Some OpenAI-compatible backends, including the one shown in your logs,
+        reject any system message that is not the single first message with:
+        "System message must be at the beginning."  The pipe may create extra
+        system messages for continuity/history, so this method merges every
+        system message into one first system message and removes all later
+        system messages.
         """
-        out: list[dict[str, Any]] = []
+        system_parts: list[str] = []
+        non_system: list[dict[str, Any]] = []
         for m in messages or []:
             if not isinstance(m, dict):
                 continue
@@ -1903,10 +1911,13 @@ Final review rules:
             if role not in {"system", "user", "assistant", "tool"}:
                 continue
 
-            clean: dict[str, Any] = {
-                "role": role,
-                "content": self._message_content_to_text(m.get("content")),
-            }
+            content = self._message_content_to_text(m.get("content"))
+            if role == "system":
+                if content.strip():
+                    system_parts.append(content.strip())
+                continue
+
+            clean: dict[str, Any] = {"role": role, "content": content}
             name = m.get("name")
             if isinstance(name, str) and name.strip():
                 clean["name"] = name.strip()
@@ -1914,7 +1925,12 @@ Final review rules:
                 clean["tool_calls"] = m.get("tool_calls")
             if role == "tool" and m.get("tool_call_id"):
                 clean["tool_call_id"] = str(m.get("tool_call_id"))
-            out.append(clean)
+            non_system.append(clean)
+
+        out: list[dict[str, Any]] = []
+        if system_parts:
+            out.append({"role": "system", "content": "\n\n".join(system_parts)})
+        out.extend(non_system)
         return out
 
     def _message_content_to_text(self, content: Any) -> str:
