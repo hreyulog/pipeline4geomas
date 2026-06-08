@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.6.6-agent-interaction-ui
+version: 0.6.7-final-synthesis-packets
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
@@ -11,7 +11,9 @@ Design:
 - Specialists receive the original user request and maintain per-chat history_dialogue.
 - Four independent dialogue histories are kept: main_agent, kb_agent, gis_agent, web_agent.
 - Compact UI status mode reduces noisy per-tool start/finish messages.
-- Agent interaction UI shows main_agent → specialist task handoff and specialist → main_agent result summary.
+- Agent interaction UI shows main_agent → specialist task handoff and specialist → main_agent result packet summary.
+- Specialists return structured result packets to main_agent instead of final user-facing reports.
+- A dedicated final synthesis step integrates specialist packets; main-agent routing iterations are not used as the final answer.
 - Underlying OpenWebUI/native helper tools are retained, but exposed only inside specialists.
 - KB agent uses the user-provided geology analyst prompt.
 - No legacy single-agent prompt block.
@@ -33,7 +35,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 
-VERSION = "0.6.6-agent-interaction-ui"
+VERSION = "0.6.7-final-synthesis-packets"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -101,6 +103,8 @@ class Pipe:
             "UI_AGENT_TASK_MAX_CHARS": 320,
             "UI_AGENT_CONSTRAINTS_MAX_CHARS": 180,
             "UI_AGENT_RESULT_MAX_CHARS": 520,
+            "SPECIALIST_PACKET_RESULT_MAX_CHARS": 4500,
+            "FINAL_SYNTHESIS_PACKET_MAX_CHARS": 14000,
         }
 
         def __getattr__(self, name: str) -> Any:
@@ -176,6 +180,7 @@ class Pipe:
             "__tool_sources__": [],
             "__latest_user_query__": query,
             "__session_key__": session_key,
+            "__specialist_packets__": [],
         }
 
         underlying_tools = await self._load_underlying_tools(
@@ -224,17 +229,25 @@ class Pipe:
             await self._emit(__event_emitter__, f"🔖 Citation sources prepared: {len(prepared_sources)}", done=False)
             await self._emit_openwebui_citations(__event_emitter__, prepared_sources)
 
-        final_messages = self._inject_citation_context(result.get("messages") or [], prepared_sources)
+        specialist_packets = extra_params.get("__specialist_packets__") or []
+        await self._emit(__event_emitter__, f"🧩 Final synthesis from {len(specialist_packets)} specialist packet(s)", done=False)
+        final_messages = self._build_final_synthesis_messages(
+            user_query=query,
+            main_result=result,
+            specialist_packets=specialist_packets,
+            prepared_sources=prepared_sources,
+        )
+        final_messages = self._inject_citation_context(final_messages, prepared_sources)
         if self.valves.STREAM_FINAL_ANSWER:
             emitted = False
-            async for chunk in self._final_without_tools_stream(final_messages):
+            async for chunk in self._final_without_tools_stream(final_messages, synthesis=True):
                 emitted = True
                 yield chunk
             if not emitted:
-                answer = await self._final_without_tools(final_messages)
+                answer = await self._final_without_tools(final_messages, synthesis=True)
                 yield answer or (result.get("content") or "No response produced.")
         else:
-            answer = await self._final_without_tools(final_messages)
+            answer = await self._final_without_tools(final_messages, synthesis=True)
             yield answer or (result.get("content") or "No response produced.")
 
         await self._emit(
@@ -358,9 +371,10 @@ Core rules:
 7. For KB tasks, do not rewrite the task into a rigid workflow and do not solve the KB task yourself. Call kb_agent with the user's original request as the primary task and put only source restrictions in constraints. Let kb_agent perform its own discovery → search_knowledge_files → query_knowledge_files → analysis loop.
 8. If only one specialist is available because of an explicit scope, call that specialist once first. After it returns, preserve its evidence and citations; only lightly organize the final answer. Do not reinterpret unsupported facts.
 9. Do not mix objects. Treat filenames and source metadata as evidence boundaries.
-10. Final answers must be concise, technical, and source-cited.
-11. If a field is not verified by the requested source class, say "No data available for [X]" or "Not verified by available sources".
-12. Do not invent citations or facts.
+10. Specialist tools return structured result packets. After collecting them, stop routing and let the dedicated final synthesis step integrate the packets. Do not attempt to write the user-facing final report inside the routing loop.
+11. Final answers must be concise, technical, and source-cited.
+12. If a field is not verified by the requested source class, say "No data available for [X]" or "Not verified by available sources".
+13. Do not invent citations or facts.
 """.strip()
         )
 
@@ -670,8 +684,121 @@ If no reliable source is found, say "No data available for [X]".
             max_iterations=int(self.valves.SPECIALIST_MAX_ITERATIONS),
         )
         content = result.get("content") or "No response produced."
-        await self._emit_agent_return(event_emitter, interaction_id=interaction_id, agent_name=agent_name, result_text=content)
-        return content
+        packet = self._make_specialist_result_packet(
+            agent_name=agent_name,
+            task=task,
+            constraints=constraints,
+            expected_output=expected_output,
+            result_text=content,
+        )
+        packets = extra_params.setdefault("__specialist_packets__", [])
+        if isinstance(packets, list):
+            packets.append(packet)
+        packet_text = json.dumps(packet, ensure_ascii=False, indent=2)
+        await self._emit_agent_return(
+            event_emitter,
+            interaction_id=interaction_id,
+            agent_name=agent_name,
+            result_text=packet.get("summary") or content,
+        )
+        return packet_text
+
+
+    def _extract_result_summary(self, text: str, limit: int = 900) -> str:
+        """Compact, human-readable summary for UI and final synthesis packets."""
+        raw = str(text or "").strip()
+        if not raw:
+            return "No response produced."
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        picked: list[str] = []
+        for ln in lines:
+            if ln.startswith("#") or re.match(r"^(\d+\.|[-*]\s+|[A-ZА-ЯЁ][^|]{0,80}:)", ln):
+                picked.append(re.sub(r"\s+", " ", ln))
+            if len(" / ".join(picked)) >= limit:
+                break
+        if not picked:
+            return truncate_text(raw, limit)
+        return truncate_text(" / ".join(picked), limit)
+
+    def _make_specialist_result_packet(
+        self,
+        *,
+        agent_name: str,
+        task: str,
+        constraints: str,
+        expected_output: str,
+        result_text: str,
+    ) -> dict[str, Any]:
+        """Return a structured packet for main_agent/final synthesis.
+
+        This intentionally does not expose the specialist report as the final user answer.
+        The raw report is carried only as evidence text for synthesis and is capped.
+        """
+        max_chars = int(getattr(self.valves, "SPECIALIST_PACKET_RESULT_MAX_CHARS", 4500))
+        status = "completed"
+        lower = str(result_text or "").lower()
+        if "error" in lower or "ошиб" in lower or "failed" in lower or "runtimeerror" in lower:
+            status = "partial_or_errors_reported"
+        return {
+            "type": "specialist_result_packet",
+            "agent": agent_name,
+            "status": status,
+            "task": truncate_text(task, 900),
+            "constraints": truncate_text(constraints, 600),
+            "expected_output": truncate_text(expected_output, 400),
+            "summary": self._extract_result_summary(result_text, 1000),
+            "result_excerpt": truncate_text(result_text, max_chars),
+            "synthesis_instruction": (
+                "Use this packet as specialist evidence. Integrate it with other packets; "
+                "do not paste it verbatim as the final answer. Preserve stated limitations/errors."
+            ),
+        }
+
+    def _build_final_synthesis_messages(
+        self,
+        *,
+        user_query: str,
+        main_result: dict[str, Any],
+        specialist_packets: list[dict[str, Any]],
+        prepared_sources: list[dict[str, Any]],
+    ) -> list[dict[str, str]]:
+        """Build a dedicated final synthesis prompt from specialist packets."""
+        max_chars = int(getattr(self.valves, "FINAL_SYNTHESIS_PACKET_MAX_CHARS", 14000))
+        packet_text = json.dumps(specialist_packets or [], ensure_ascii=False, indent=2)
+        packet_text = truncate_text(packet_text, max_chars)
+        source_hint = ""
+        if prepared_sources:
+            source_hint = (
+                "\nCitation numbers will be provided in a following message. Use only those numbers; "
+                "do not invent source numbers."
+            )
+        system = self._format_prompt(
+            """
+You are the final synthesis editor for a multi-agent geology research pipeline.
+Date: {{CURRENT_DATETIME}}
+Language: always match the user's language.
+
+You receive structured specialist_result_packets from kb_agent, gis_agent, and/or web_agent.
+Your job is to produce one integrated final answer for the user.
+
+Rules:
+1. Do NOT paste any specialist packet/report verbatim. Integrate, deduplicate, and reorganize.
+2. Preserve all major specialist contributions. If KB/GIS/Web ran, include each in the final answer or explicitly say no reliable result was obtained from that specialist.
+3. If a specialist reports failures, partial data, or missing evidence, state that limitation clearly. Do not turn partial GIS/web results into verified facts.
+4. Keep source classes separate when relevant: application/registration, project/license, fund/archive materials, GIS, web. Do not merge them into one evidence class.
+5. Quantitative values must be copied exactly from the packets/sources. Do not round or change 1000 into 100, etc.
+6. Cite factual claims with the provided citation numbers only. Every important factual claim should have a citation when available.
+7. If a claim is not verified by the requested source class, say “Not verified by available sources” or “No data available for [X]”.
+8. Produce a clean user-facing answer, not an agent log.
+""".strip()
+        )
+        user = (
+            f"Original user request:\n{user_query}\n\n"
+            f"Specialist result packets:\n{packet_text}\n"
+            f"{source_hint}\n\n"
+            "Write the final integrated answer now."
+        )
+        return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
     # ------------------------------------------------------------------
     # REST helper tools
@@ -856,7 +983,16 @@ If no reliable source is found, say "No data available for [X]".
                     }
                 )
 
-        current_messages.append({"role": "user", "content": "Maximum iterations reached. Provide the best answer from evidence gathered so far."})
+        if agent_name == "main_agent":
+            content = (
+                "Main agent routing iterations reached. Specialist result packets have been collected; "
+                "the dedicated final synthesis step will now integrate them."
+            )
+            current_messages.append({"role": "assistant", "content": content})
+            self._append_agent_history_dialogue(agent_name, extra_params, history_input, content)
+            return {"content": content, "messages": current_messages}
+
+        current_messages.append({"role": "user", "content": "Maximum iterations reached. Provide a concise specialist result packet-style report from evidence gathered so far."})
         content = await self._final_without_tools(current_messages)
         current_messages.append({"role": "assistant", "content": content})
         self._append_agent_history_dialogue(agent_name, extra_params, history_input, content)
@@ -1354,13 +1490,25 @@ If no reliable source is found, say "No data available for [X]".
                     if delta.get("content"):
                         yield delta.get("content")
 
-    async def _final_without_tools(self, messages: list[dict[str, Any]]) -> str:
-        msgs = [*messages, {"role": "user", "content": "Provide the final answer now. Do not call tools and do not output tool markup."}]
+    async def _final_without_tools(self, messages: list[dict[str, Any]], synthesis: bool = False) -> str:
+        instruction = (
+            "Produce the final integrated synthesis now. Do not call tools, do not output tool markup, "
+            "and do not paste specialist reports verbatim."
+            if synthesis
+            else "Provide the final answer now. Do not call tools and do not output tool markup."
+        )
+        msgs = [*messages, {"role": "user", "content": instruction}]
         response = await self._external_chat_completion(messages=msgs, tools_param=None, use_tools=False, max_tokens=int(self.valves.FINAL_MAX_TOKENS))
         return (self._first_message_from_completion(response).get("content") or "").strip()
 
-    async def _final_without_tools_stream(self, messages: list[dict[str, Any]]):
-        msgs = [*messages, {"role": "user", "content": "Provide the final answer now. Do not call tools and do not output tool markup."}]
+    async def _final_without_tools_stream(self, messages: list[dict[str, Any]], synthesis: bool = False):
+        instruction = (
+            "Produce the final integrated synthesis now. Do not call tools, do not output tool markup, "
+            "and do not paste specialist reports verbatim."
+            if synthesis
+            else "Provide the final answer now. Do not call tools and do not output tool markup."
+        )
+        msgs = [*messages, {"role": "user", "content": instruction}]
         async for chunk in self._external_chat_completion_stream(messages=msgs, max_tokens=int(self.valves.FINAL_MAX_TOKENS)):
             yield chunk
 
