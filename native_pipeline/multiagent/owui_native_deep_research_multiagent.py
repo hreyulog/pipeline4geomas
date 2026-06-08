@@ -15,6 +15,7 @@ Design:
 - Agent interaction UI shows main_agent → specialist task handoff and specialist → main_agent result packet summary.
 - Specialists return structured result packets to main_agent instead of final user-facing reports.
 - A dedicated main-agent final review step re-reads the original question and integrates specialist packets into one final report.
+- KB agent UI shows search_knowledge_files/query_knowledge_files query, count, and scope details.
 - Underlying OpenWebUI/native helper tools are retained, but exposed only inside specialists.
 - KB agent uses the user-provided geology analyst prompt.
 - No legacy single-agent prompt block.
@@ -100,6 +101,10 @@ class Pipe:
             "UI_SHOW_UNDERLYING_TOOL_FINISH": False,
             "UI_SHOW_COUNT_REDUCTION_NOTES": False,
             "UI_SHOW_KB_SCOPE_REMEMBER_NOTES": True,
+            "UI_SHOW_KB_QUERY_DETAILS": True,
+            "UI_KB_QUERY_MAX_CHARS": 180,
+            "UI_KB_SCOPE_MAX_CHARS": 220,
+            "UI_KB_FILE_NAMES_MAX": 3,
             "UI_SHOW_REST_HELPER_INJECTION": False,
             "UI_SHOW_AGENT_INTERACTIONS": True,
             "UI_AGENT_TASK_MAX_CHARS": 320,
@@ -1636,7 +1641,7 @@ Final review rules:
 
             for tc in filtered:
                 result = await self._execute_tool_call(
-                    tc, tools_dict, extra_params, event_emitter
+                    tc, tools_dict, extra_params, event_emitter, agent_name=agent_name
                 )
                 current_messages.append(
                     {
@@ -1684,6 +1689,7 @@ Final review rules:
         tools_dict: dict[str, Any],
         extra_params: dict[str, Any],
         event_emitter,
+        agent_name: str = "",
     ) -> dict[str, Any]:
         tool_call_id = self._tool_call_id(tc)
         tool_name = self._tool_call_name(tc)
@@ -1702,6 +1708,14 @@ Final review rules:
         args, kb_note = self._prepare_kb_tool_args(tool_name, args, tool, extra_params)
         if kb_note:
             await self._emit_kb_note(event_emitter, kb_note)
+
+        await self._emit_kb_tool_query_detail(
+            event_emitter,
+            agent_name=agent_name,
+            tool_name=tool_name,
+            tool=tool,
+            args=args,
+        )
 
         if self._show_tool_start(tool_name):
             await self._emit(
@@ -2063,7 +2077,11 @@ Final review rules:
             "updated_at": time.time(),
         }
         extra_params["__last_kb_file_search_scope__"] = scope
-        return f"remembered scope: {len(knowledge_ids)} KB, {len(file_ids)} file/doc"
+        file_preview = ""
+        if file_names:
+            names = file_names[: int(getattr(self.valves, "UI_KB_FILE_NAMES_MAX", 3))]
+            file_preview = " | files: " + "; ".join(truncate_text(x, 70) for x in names)
+        return f"remembered scope: {len(knowledge_ids)} KB, {len(file_ids)} file/doc{file_preview}"
 
     # ------------------------------------------------------------------
     # Filtering / routing
@@ -3131,6 +3149,59 @@ Final review rules:
         return truncate_text(
             summary, int(getattr(self.valves, "UI_AGENT_RESULT_MAX_CHARS", 520))
         )
+
+    def _format_kb_scope_for_ui(self, args: dict[str, Any]) -> str:
+        keys = [
+            "knowledge_id", "knowledge_ids", "knowledge_base_id", "knowledge_base_ids",
+            "collection_id", "collection_ids", "kb_id", "kb_ids",
+            "file_id", "file_ids", "document_id", "document_ids",
+        ]
+        parts: list[str] = []
+        for key in keys:
+            value = (args or {}).get(key)
+            if value in (None, "", [], {}):
+                continue
+            if isinstance(value, list):
+                if not value:
+                    continue
+                preview = ",".join(truncate_text(v, 22) for v in value[:3])
+                suffix = f"+{len(value)-3}" if len(value) > 3 else ""
+                parts.append(f"{key}=[{preview}{suffix}]")
+            else:
+                parts.append(f"{key}={truncate_text(value, 36)}")
+        if not parts:
+            return "global/unscoped"
+        return truncate_text("; ".join(parts), int(getattr(self.valves, "UI_KB_SCOPE_MAX_CHARS", 220)))
+
+    async def _emit_kb_tool_query_detail(
+        self,
+        emitter,
+        *,
+        agent_name: str,
+        tool_name: str,
+        tool: Any,
+        args: dict[str, Any],
+    ) -> None:
+        if not getattr(self.valves, "UI_SHOW_KB_QUERY_DETAILS", True):
+            return
+        if str(agent_name or "") != "kb_agent":
+            return
+        is_search = self._is_kb_file_search_tool_name(tool_name, tool)
+        is_query = self._is_kb_query_tool_name(tool_name, tool)
+        if not (is_search or is_query):
+            return
+        q = truncate_text((args or {}).get("query") or (args or {}).get("q") or "", int(getattr(self.valves, "UI_KB_QUERY_MAX_CHARS", 180)))
+        count = (args or {}).get("count") or (args or {}).get("limit") or (args or {}).get("top_k") or (args or {}).get("k")
+        scope = self._format_kb_scope_for_ui(args or {})
+        icon = "🔎" if is_search else "🔍"
+        action = "search files" if is_search else "query evidence"
+        details = [f"{icon} kb_agent {action}"]
+        if q:
+            details.append(f"query: {q}")
+        if count not in (None, ""):
+            details.append(f"count: {count}")
+        details.append(f"scope: {scope}")
+        await self._emit(emitter, " | ".join(details), done=False)
 
     async def _emit_kb_note(self, emitter, note: str) -> None:
         text = str(note or "")
