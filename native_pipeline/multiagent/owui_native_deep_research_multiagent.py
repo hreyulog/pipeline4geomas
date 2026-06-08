@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.6.7-final-synthesis-packets
+version: 0.6.9-main-agent-final-review
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
@@ -13,7 +13,7 @@ Design:
 - Compact UI status mode reduces noisy per-tool start/finish messages.
 - Agent interaction UI shows main_agent → specialist task handoff and specialist → main_agent result packet summary.
 - Specialists return structured result packets to main_agent instead of final user-facing reports.
-- A dedicated final synthesis step integrates specialist packets; main-agent routing iterations are not used as the final answer.
+- A dedicated main-agent final review step re-reads the original question and integrates specialist packets into one final report.
 - Underlying OpenWebUI/native helper tools are retained, but exposed only inside specialists.
 - KB agent uses the user-provided geology analyst prompt.
 - No legacy single-agent prompt block.
@@ -35,7 +35,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 
-VERSION = "0.6.7-final-synthesis-packets"
+VERSION = "0.6.9-main-agent-final-review"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -103,8 +103,11 @@ class Pipe:
             "UI_AGENT_TASK_MAX_CHARS": 320,
             "UI_AGENT_CONSTRAINTS_MAX_CHARS": 180,
             "UI_AGENT_RESULT_MAX_CHARS": 520,
+            "UI_ERROR_MAX_CHARS": 900,
+            "FINAL_SYNTHESIS_USE_STREAM": False,
             "SPECIALIST_PACKET_RESULT_MAX_CHARS": 4500,
             "FINAL_SYNTHESIS_PACKET_MAX_CHARS": 14000,
+            "FINAL_SYNTHESIS_HISTORY_MAX_CHARS": 7000,
         }
 
         def __getattr__(self, name: str) -> Any:
@@ -233,22 +236,32 @@ class Pipe:
         await self._emit(__event_emitter__, f"🧩 Final synthesis from {len(specialist_packets)} specialist packet(s)", done=False)
         final_messages = self._build_final_synthesis_messages(
             user_query=query,
+            conversation_messages=messages,
             main_result=result,
             specialist_packets=specialist_packets,
             prepared_sources=prepared_sources,
         )
         final_messages = self._inject_citation_context(final_messages, prepared_sources)
-        if self.valves.STREAM_FINAL_ANSWER:
+        final_fallback = self._fallback_synthesis_from_packets(
+            user_query=query,
+            specialist_packets=specialist_packets,
+            prepared_sources=prepared_sources,
+        )
+        # For synthesis, prefer non-streaming by default. Some OpenAI-compatible
+        # local endpoints occasionally return no streamed content for long
+        # synthesis prompts; never fall back to the main-agent routing placeholder.
+        use_stream_for_synthesis = bool(getattr(self.valves, "FINAL_SYNTHESIS_USE_STREAM", False))
+        if self.valves.STREAM_FINAL_ANSWER and use_stream_for_synthesis:
             emitted = False
             async for chunk in self._final_without_tools_stream(final_messages, synthesis=True):
                 emitted = True
                 yield chunk
             if not emitted:
                 answer = await self._final_without_tools(final_messages, synthesis=True)
-                yield answer or (result.get("content") or "No response produced.")
+                yield answer or final_fallback
         else:
             answer = await self._final_without_tools(final_messages, synthesis=True)
-            yield answer or (result.get("content") or "No response produced.")
+            yield answer or final_fallback
 
         await self._emit(
             __event_emitter__,
@@ -758,47 +771,106 @@ If no reliable source is found, say "No data available for [X]".
         self,
         *,
         user_query: str,
+        conversation_messages: list[dict[str, Any]],
         main_result: dict[str, Any],
         specialist_packets: list[dict[str, Any]],
         prepared_sources: list[dict[str, Any]],
     ) -> list[dict[str, str]]:
-        """Build a dedicated final synthesis prompt from specialist packets."""
-        max_chars = int(getattr(self.valves, "FINAL_SYNTHESIS_PACKET_MAX_CHARS", 14000))
+        """Build the final report prompt as main_agent's review step.
+
+        The main agent re-reads the original user request/conversation and then
+        integrates all specialist result packets into one user-facing report.
+        This is intentionally separate from the routing loop so that routing
+        iteration limits do not become the final answer.
+        """
+        max_packet_chars = int(getattr(self.valves, "FINAL_SYNTHESIS_PACKET_MAX_CHARS", 14000))
+        max_history_chars = int(getattr(self.valves, "FINAL_SYNTHESIS_HISTORY_MAX_CHARS", 7000))
         packet_text = json.dumps(specialist_packets or [], ensure_ascii=False, indent=2)
-        packet_text = truncate_text(packet_text, max_chars)
+        packet_text = truncate_text(packet_text, max_packet_chars)
+        history_text = self._format_conversation_excerpt(conversation_messages, max_history_chars)
+
         source_hint = ""
         if prepared_sources:
             source_hint = (
                 "\nCitation numbers will be provided in a following message. Use only those numbers; "
-                "do not invent source numbers."
+                "do not invent source numbers. If a packet mentions facts without an available citation, "
+                "either cite the closest provided source or mark the claim as not fully cited."
             )
+
         system = self._format_prompt(
             """
-You are the final synthesis editor for a multi-agent geology research pipeline.
+You are main_agent, the final orchestrator of a multi-agent geology research pipeline.
 Date: {{CURRENT_DATETIME}}
 Language: always match the user's language.
 
-You receive structured specialist_result_packets from kb_agent, gis_agent, and/or web_agent.
-Your job is to produce one integrated final answer for the user.
+You have already routed the user's task to specialist agents. Now you must re-read the original user request and the conversation context, then combine specialist_result_packets from kb_agent, gis_agent, and/or web_agent into ONE final user-facing report.
 
-Rules:
-1. Do NOT paste any specialist packet/report verbatim. Integrate, deduplicate, and reorganize.
-2. Preserve all major specialist contributions. If KB/GIS/Web ran, include each in the final answer or explicitly say no reliable result was obtained from that specialist.
-3. If a specialist reports failures, partial data, or missing evidence, state that limitation clearly. Do not turn partial GIS/web results into verified facts.
-4. Keep source classes separate when relevant: application/registration, project/license, fund/archive materials, GIS, web. Do not merge them into one evidence class.
-5. Quantitative values must be copied exactly from the packets/sources. Do not round or change 1000 into 100, etc.
-6. Cite factual claims with the provided citation numbers only. Every important factual claim should have a citation when available.
-7. If a claim is not verified by the requested source class, say “Not verified by available sources” or “No data available for [X]”.
-8. Produce a clean user-facing answer, not an agent log.
+Final review rules:
+1. First satisfy the original user request, not the specialist wording. The original user request is authoritative.
+2. Treat specialist packets as evidence reports, not final text. Do NOT paste any specialist report verbatim. Integrate, deduplicate, and reorganize.
+3. Include every specialist that ran. If KB/GIS/Web ran, provide a clearly labeled section or concise finding for it. If a specialist has partial data/errors, state that limitation clearly.
+4. Keep evidence classes separate when relevant: application/registration, project/license, fund/archive materials, GIS, web. Do not merge them into one evidence class.
+5. Quantitative values must be copied exactly from packets/sources. Do not round, convert, or change values unless explicitly shown.
+6. Resolve conflicts explicitly: supported / contradicted / not verified / partially verified.
+7. Cite factual claims with the provided citation numbers only. Do not invent citation numbers.
+8. Produce a clean final report. Do not mention internal packet JSON, routing iterations, or tool loop mechanics.
 """.strip()
         )
         user = (
-            f"Original user request:\n{user_query}\n\n"
-            f"Specialist result packets:\n{packet_text}\n"
+            f"Original user request (authoritative):\n{user_query}\n\n"
+            f"Conversation excerpt for main_agent review:\n{history_text}\n\n"
+            f"Specialist result packets to integrate:\n{packet_text}\n"
             f"{source_hint}\n\n"
-            "Write the final integrated answer now."
+            "As main_agent, write the final integrated report now. Re-check the original request before structuring the answer."
         )
         return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+    def _fallback_synthesis_from_packets(
+        self,
+        *,
+        user_query: str,
+        specialist_packets: list[dict[str, Any]],
+        prepared_sources: list[dict[str, Any]],
+    ) -> str:
+        """Deterministic fallback when the final LLM returns empty output.
+
+        This prevents the user from seeing the main-agent routing placeholder.
+        It is intentionally concise and clearly labels itself as a fallback.
+        """
+        lines: list[str] = []
+        lines.append("# Интегрированная сводка по результатам агентов")
+        lines.append("")
+        lines.append("Финальный синтез LLM не вернул текст, поэтому ниже приведена резервная структурированная сводка по пакетам specialist agents.")
+        lines.append("")
+        if not specialist_packets:
+            lines.append("No data available for specialist results.")
+            return "\n".join(lines).strip()
+
+        for packet in specialist_packets:
+            if not isinstance(packet, dict):
+                continue
+            agent = str(packet.get("agent") or "specialist")
+            status = str(packet.get("status") or "unknown")
+            summary = str(packet.get("summary") or packet.get("result_excerpt") or "No summary available.").strip()
+            lines.append(f"## {agent} — {status}")
+            lines.append("")
+            if packet.get("task"):
+                lines.append(f"**Task:** {truncate_text(packet.get('task'), 300)}")
+            lines.append("")
+            lines.append(truncate_text(summary, 1200))
+            lines.append("")
+
+        if prepared_sources:
+            lines.append("## Источники, подготовленные для цитирования")
+            lines.append("")
+            for s in prepared_sources[:12]:
+                rid = s.get("ref_id")
+                title = s.get("title") or "Source"
+                tool = s.get("tool") or ""
+                lines.append(f"- [{rid}] {title}" + (f" ({tool})" if tool else ""))
+            lines.append("")
+        return "\n".join(lines).strip()
 
     # ------------------------------------------------------------------
     # REST helper tools
@@ -1055,9 +1127,15 @@ Rules:
                 await self._emit(event_emitter, f"✅ {tool_name} done ({time.time() - started:.1f}s)", done=False)
             return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": text}
         except Exception as exc:
-            self._debug("tool_failed", {"tool": tool_name, "error": f"{type(exc).__name__}: {exc}"})
-            await self._emit(event_emitter, f"❌ {tool_name} failed: {type(exc).__name__}", done=False)
-            return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": f"Error executing {tool_name}: {type(exc).__name__}"}
+            err_type = type(exc).__name__
+            err_text = truncate_text(str(exc), int(getattr(self.valves, "UI_ERROR_MAX_CHARS", 900)))
+            self._debug("tool_failed", {"tool": tool_name, "error": f"{err_type}: {err_text}"})
+            if err_text:
+                await self._emit(event_emitter, f"❌ {tool_name} failed: {err_type} — {err_text}", done=False)
+            else:
+                await self._emit(event_emitter, f"❌ {tool_name} failed: {err_type}", done=False)
+            full_error = f"Error executing {tool_name}: {err_type}" + (f": {err_text}" if err_text else "")
+            return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": full_error}
 
 
     # ------------------------------------------------------------------
@@ -1515,6 +1593,24 @@ Rules:
     # ------------------------------------------------------------------
     # Message/tool utilities
     # ------------------------------------------------------------------
+
+    def _format_conversation_excerpt(self, messages: list[dict[str, Any]], max_chars: int) -> str:
+        parts: list[str] = []
+        for m in messages or []:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "")
+            if role not in {"user", "assistant"}:
+                continue
+            content = str(m.get("content") or "").strip()
+            if not content:
+                continue
+            # Avoid feeding previous internal-looking placeholder answers back into final review.
+            if content.startswith("Main agent routing iterations reached"):
+                continue
+            parts.append(f"{role}: {truncate_text(content, 1600)}")
+        text = "\n\n".join(parts)
+        return truncate_text(text, max_chars) if text else "No prior conversation context available."
 
     def _build_messages_for_agent(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return self._strip_tool_messages(messages)
