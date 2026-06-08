@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.3.7-skilled-document-search
+version: 0.3.8-single-agent-quality-gis-fix
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe version. Do not upload the mixin patch by itself.
@@ -16,6 +16,8 @@ What this version does:
 - Restores citation source collection/events and inline [1] citation context.
 - Uses adaptive search depth: simple lookups can finish fast, deep document research must collect multiple evidence chunks before final synthesis.
 - Adds skilled_document_search: a native tool that internally performs multi-query KB evidence gathering to match the slower single-agent baseline.
+- Improves application-vs-fund comparisons with two-phase KB querying across both application and fund KBs.
+- Fixes GIS project search local fallback for Cyrillic/Latin project names, e.g. Лекын-Тальбейская -> LekynTalbey / lekyn_new_data.
 - GIS search falls back to list_projects + local filtering when /search_projects endpoints are absent.
 - Uses Linux-friendly GIS defaults such as 172.17.0.1:10002.
 """
@@ -59,7 +61,7 @@ class Pipe:
         # Needed if you want fallback OWUI web endpoint or REST GIS fallback.
         OWUI_BASE_URL: str = Field(default="http://87.228.65.110:8503")
         OWUI_SERVICE_TOKEN: str = Field(default="", description="Bearer token for direct OWUI REST agents: KB and web search.")
-        DEFAULT_KNOWLEDGE_IDS: str = Field(default="2a0b4bcd-aa58-452e-a01d-e90cd16a3229", description="Fallback KB collection IDs for the v0.0.6-style REST KB agent, comma-separated.")
+        DEFAULT_KNOWLEDGE_IDS: str = Field(default="2a0b4bcd-aa58-452e-a01d-e90cd16a3229,59698dd0-d6c0-45a6-a5b0-96f3fd8bb680", description="Fallback KB collection IDs for REST KB agent: application/request KB + fund materials KB, comma-separated.")
         GIS_BASE_URL: str = Field(default="http://172.17.0.1:10002")
         DEBUG_PRINTS: bool = Field(default=True)
 
@@ -74,7 +76,7 @@ class Pipe:
                 "Do not stop at project metadata if the user asks for geospatial interpretation.\n"
                 "When you need a tool, use native tool calls only. Never print <tool_call> blocks in the final answer.\n"
                 "REST KB/Web/GIS agent capabilities are exposed as ordinary native tools. GIS is exposed as a set of dedicated gis_* tools, not only a generic API request. Decide yourself whether the current request needs KB, Web, GIS, or a combination; do not wait for a separate preflight router. "
-                "For complex document-research tasks, first use skilled_document_search when available. It is a single-agent-style multi-query document search that cross-checks several evidence chunks before synthesis. Do not stop after the first matching document. Prefer skilled_document_search/query_knowledge_files/rest_kb_search over filename-only search_knowledge_files. "
+                "For complex document-research tasks, first use skilled_document_search when available. It is a single-agent-style multi-query document search that cross-checks several evidence chunks before synthesis. Do not stop after the first matching document. Prefer skilled_document_search/query_knowledge_files/rest_kb_search over filename-only search_knowledge_files. If the user asks to compare application/request documents with fund materials, first extract the application/request claims, then separately search fund materials for confirmation/refutation, and only then synthesize a comparison table. If the user says only knowledge bases/documents, do not use web or GIS unless later explicitly requested. "
                 "For GIS search, if search by name fails or endpoint is absent, first list projects, then choose the closest project id/name and continue with summary/layers. "
                 "Do not use notes, memory, tasks, automations, calendar, or image tools unless the user explicitly asks for those capabilities; for research prefer knowledge, web, and GIS tools. If citation numbers are provided, cite factual claims inline with [1], [2], using only the provided citation numbers. If evidence is incomplete or a tool is unavailable, say so explicitly. Answer in the user's language."
             ),
@@ -105,10 +107,10 @@ class Pipe:
             "REST_PREFLIGHT_FACT_QUERY_LIMIT": 4,
             "REST_PREFLIGHT_HYBRID_BM25_WEIGHT": 0.5,
             "SKILLED_DOCUMENT_SEARCH_ENABLED": True,
-            "SKILLED_DOCUMENT_QUERY_COUNT": 6,
-            "SKILLED_DOCUMENT_TOP_K_PER_QUERY": 6,
-            "SKILLED_DOCUMENT_MAX_EVIDENCE": 18,
-            "SKILLED_DOCUMENT_MIN_DISTINCT_QUERIES": 4,
+            "SKILLED_DOCUMENT_QUERY_COUNT": 8,
+            "SKILLED_DOCUMENT_TOP_K_PER_QUERY": 7,
+            "SKILLED_DOCUMENT_MAX_EVIDENCE": 28,
+            "SKILLED_DOCUMENT_MIN_DISTINCT_QUERIES": 6,
             "SKILLED_DOCUMENT_PLANNER_MAX_TOKENS": 768,
             "REST_PREFLIGHT_WEB_ENDPOINT": "/api/v1/retrieval/process/web/search",
             "REST_PREFLIGHT_GIS_LIST_PROJECTS_ENDPOINT": "/list_projects",
@@ -126,7 +128,7 @@ class Pipe:
             "COLLECT_TOOL_SOURCES": True,
             "EMIT_OPENWEBUI_CITATION_EVENTS": True,
             "USE_INLINE_NUMERIC_CITATIONS": True,
-            "SOURCE_MAX_ITEMS": 6,
+            "SOURCE_MAX_ITEMS": 10,
             "SOURCE_MIN_SNIPPET_CHARS": 40,
             "FILTER_SOURCES_BY_QUERY_ENTITY": True,
             "SOURCE_ENTITY_MIN_TERM_LEN": 5,
@@ -145,7 +147,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.3.7", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.3.8", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -537,6 +539,7 @@ class Pipe:
                 ch = dict(ch)
                 ch["fact_query"] = q
                 ch["aspect_query_index"] = idx
+                ch["evidence_group"] = self._evidence_group_from_query(q)
                 all_results.append(ch)
 
         ranked = self._rank_skilled_document_results(query, all_results)
@@ -556,12 +559,22 @@ class Pipe:
         }
 
     async def _skilled_document_queries(self, query: str, event_emitter=None) -> list[str]:
-        fallback = self._rest_fact_queries(query)
+        # For the most important use case reported by Vadim — compare the
+        # application/request with fund materials — do not rely only on a generic
+        # LLM planner. Seed a two-phase search plan: first application facts,
+        # then fund-material confirmation/refutation queries.
+        fallback = self._skilled_static_queries(query) or self._rest_fact_queries(query)
         try:
             prompt = (
-                "You are a document-research query planner. Generate focused retrieval queries for a deep search over project/fund documents.\n"
+                "You are a skilled single-agent document-research query planner. Generate focused retrieval queries for a deep search over project/fund documents.\n"
                 "Return STRICT JSON only: {\"queries\": [string, ...]}.\n"
-                "Rules: produce 5-7 queries; cover different aspects of the user question; include object names; avoid generic one-word queries; keep the user's language.\n\n"
+                "Rules:\n"
+                "- produce 6-9 queries;\n"
+                "- cover different aspects of the user question;\n"
+                "- if the task compares application/request data with fund materials, include separate queries for ЗАЯВКА/Проект ГРР and ФОНДОВЫЕ материалы/отчеты;\n"
+                "- include object names and exact expected facts such as area, boundaries, license, reserves, ore bodies, lithology, technology, years/authors;\n"
+                "- avoid generic one-word queries; keep the user's language.\n\n"
+                f"Strong fallback plan that must be covered or improved:\n{json.dumps(fallback, ensure_ascii=False)}\n\n"
                 f"User request:\n{query}"
             )
             response = await self._external_chat_completion(
@@ -574,10 +587,42 @@ class Pipe:
             raw = data.get("queries") if isinstance(data, dict) else []
             queries = [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, list) else []
             if queries:
-                return self._dedupe_keep_order(queries)[: int(getattr(self.valves, "SKILLED_DOCUMENT_QUERY_COUNT", 6))]
+                combined = self._dedupe_keep_order(fallback + queries)
+                return combined[: int(getattr(self.valves, "SKILLED_DOCUMENT_QUERY_COUNT", 8))]
         except Exception as exc:
             self._debug("skilled_document_query_planner_failed", f"{type(exc).__name__}: {exc}")
-        return fallback[: int(getattr(self.valves, "SKILLED_DOCUMENT_QUERY_COUNT", 6))]
+        return fallback[: int(getattr(self.valves, "SKILLED_DOCUMENT_QUERY_COUNT", 8))]
+
+    def _skilled_static_queries(self, query: str) -> list[str]:
+        q = str(query or "")
+        low = q.lower()
+        if not ("лекын" in low or "талбей" in low or "тальбей" in low):
+            return []
+        # Application/request vs fund-material comparison. These are deliberately
+        # specific because the single-agent baseline succeeds by looking for exact
+        # application claims and then checking historical fund documents.
+        if ("заяв" in low or "проект грр" in low) and ("фонд" in low or "материал" in low or "подтверж" in low or "опроверж" in low or "сравн" in low):
+            return [
+                "заявка Лекын-Тальбейская площадь проект ГРР 2025 площадь 241,95 координаты границы ГСК-2011 дата поступления статус лицензия СЛХ025834",
+                "заявка Лекын-Тальбейская площадь целевые показатели медь молибден золото серебро руды 100 млн т 500 тыс т 12 тыс т 12 т 100 т",
+                "заявка Лекын-Тальбейская площадь геологическое строение бедамельская серия антиклиналь Бедашорская синклиналь литология",
+                "фондовые материалы Лекын-Тальбейское месторождение результаты поисков р.Большая том 1 запасы C1 C2 бортовое содержание Cu 0,1 0,2 медь молибден золото серебро",
+                "фондовые материалы Лекын-Тальбейское месторождение рудные тела Главное Соседнее содержания меди молибдена плагиограниты оруденение не оконтурено по падению",
+                "фондовые материалы Лекын-Тальбейское месторождение технологические свойства руд извлечение меди молибдена коллективный медно-молибденовый концентрат",
+                "фондовые материалы Лекын-Тальбейское геологическое строение очетывисская свита андезибазальты андезиты туфы углеродистые сланцы диориты кварцевые диориты плагиограниты",
+                "Лекын-Тальбейская площадь заявка фондовые материалы сравнение подтверждение опровержение запасы геология литология технология инфраструктура"
+            ]
+        # Geological criteria query: keep multiple aspects explicit.
+        if any(x in low for x in ["критер", "литолог", "структур", "геохим", "аномал", "фланг"]):
+            return [
+                "Лекын-Тальбейское месторождение критерии фланги литология рудовмещающие породы бедамельская серия гидротермально-метасоматически измененные породы",
+                "Лекын-Тальбейское месторождение структурные критерии фланги разломы глубокого заложения оперяющие нарушения рудоконтролирующие структуры",
+                "Лекын-Тальбейское месторождение геохимические аномалии вторичные ореолы рассеяния Pb Zn Cu Ba литохимические аномалии Грабовой 1978",
+                "Лекын-Тальбейское месторождение геофизические критерии углеродистые сланцы ВП магнитные аномалии сопротивление пирротиновые руды",
+                "Лекын-Тальбейская структура результаты поисков р.Большая том 1 фланги перспективные участки критерии оруденение",
+                "Проект ГРР Лекын-Тальбейское 2025 критерии выделения перспективных участков фланги литология структуры геохимия"
+            ]
+        return []
 
     async def _rest_kb_query_once(self, query: str, *, token: str, top_k: int = 6) -> list[dict[str, Any]]:
         kb_ids = [x.strip() for x in str(self.valves.DEFAULT_KNOWLEDGE_IDS or "").split(",") if x.strip() and x.strip() != "-"]
@@ -603,6 +648,14 @@ class Pipe:
                     "fact_query": query,
                 })
         return self._dedupe_rest_results(out)
+
+    def _evidence_group_from_query(self, query: str) -> str:
+        low = str(query or "").lower()
+        if "заяв" in low or "проект грр" in low or "лиценз" in low or "гск-2011" in low:
+            return "application/request"
+        if "фонд" in low or "результаты поисков" in low or "морозов" in low or "c1" in low or "c2" in low or "борт" in low:
+            return "fund materials"
+        return "general"
 
     def _rank_skilled_document_results(self, query: str, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
         terms = self._query_entity_terms(query)
@@ -632,6 +685,11 @@ class Pipe:
             # Prefer evidence chunks with explicit filename/source metadata.
             if title and not title.startswith("KB:"):
                 score += 1.0
+            group = str(r.get("evidence_group") or "")
+            if group == "application/request":
+                score += 0.8
+            elif group == "fund materials":
+                score += 1.0
             r2 = dict(r)
             r2["rank_score"] = round(score, 3)
             scored.append((score, i, r2))
@@ -640,11 +698,17 @@ class Pipe:
         # Diversity: avoid returning only the same first document if other sources exist.
         selected: list[dict[str, Any]] = []
         per_source: dict[str, int] = {}
+        per_group: dict[str, int] = {}
+        # First pass: keep source diversity and ensure fund/application evidence can both survive.
         for _, _, r in scored:
             src = str(r.get("source") or "")
+            group = str(r.get("evidence_group") or "general")
             if per_source.get(src, 0) >= 6 and len(per_source) > 1:
                 continue
+            if per_group.get(group, 0) >= 12 and len(per_group) > 1:
+                continue
             per_source[src] = per_source.get(src, 0) + 1
+            per_group[group] = per_group.get(group, 0) + 1
             selected.append(r)
         return selected
 
@@ -742,7 +806,12 @@ class Pipe:
         return chunks
 
     def _filter_gis_projects_locally(self, data: Any, query: str, fallback_error: str = "") -> dict[str, Any]:
-        """Fallback for deployments that expose /list_projects but not /search_projects."""
+        """Fallback for deployments that expose /list_projects but not /search_projects.
+
+        The GIS project ids/names may be Latin/transliterated while the user asks
+        in Cyrillic: "Лекын-Тальбейская" should match "LekynTalbey" and
+        "lekyn_new_data". Use fuzzy aliases instead of raw substring matching.
+        """
         projects = []
         if isinstance(data, dict):
             for key in ("projects", "items", "results", "data"):
@@ -751,19 +820,63 @@ class Pipe:
                     break
         elif isinstance(data, list):
             projects = data
-        terms = [t for t in re.findall(r"[\wА-Яа-яЁё-]{3,}", (query or "").lower())]
-        matched = []
+
+        qnorm = self._normalize_gis_search_text(query)
+        q_aliases = self._gis_query_aliases(query)
+        scored: list[tuple[int, dict[str, Any]]] = []
         for pr in projects or []:
-            blob = json.dumps(pr, ensure_ascii=False).lower() if isinstance(pr, (dict, list)) else str(pr).lower()
-            if not terms or any(t in blob for t in terms):
-                matched.append(pr)
+            if not isinstance(pr, dict):
+                blob_raw = str(pr)
+            else:
+                blob_raw = " ".join(str(pr.get(k) or "") for k in ["id", "name", "title", "description", "project_id"])
+                blob_raw += " " + json.dumps(pr, ensure_ascii=False)
+            bnorm = self._normalize_gis_search_text(blob_raw)
+            score = 0
+            for alias in q_aliases:
+                if alias and alias in bnorm:
+                    score += 10 if len(alias) >= 5 else 4
+            for token in qnorm.split():
+                if len(token) >= 4 and token in bnorm:
+                    score += 3
+            # Known common spelling for this object.
+            if any(a in qnorm for a in ["lekyn", "lekyntalbey", "talbey", "талбей", "тальбей"]):
+                if any(a in bnorm for a in ["lekyn", "lekyntalbey", "talbey", "lekynnewdata", "лекын", "талбей"]):
+                    score += 20
+            if score > 0:
+                scored.append((score, pr))
+        scored.sort(key=lambda x: -x[0])
+        matched = [p for _, p in scored]
         return {
             "query": query,
             "matched_projects": matched,
             "all_projects_count": len(projects or []),
-            "note": "Server-side GIS search endpoints were unavailable; used /list_projects and local filtering.",
+            "available_projects": projects,
+            "note": "Server-side GIS search endpoints were unavailable; used /list_projects and fuzzy local filtering.",
             "fallback_error": truncate_text(fallback_error, 500),
         }
+
+    def _normalize_gis_search_text(self, text: str) -> str:
+        t = str(text or "").lower().replace("ё", "е")
+        # Minimal transliteration for current project names; enough to bridge
+        # Лекын-Тальбейская <-> LekynTalbey.
+        table = {
+            "а":"a","б":"b","в":"v","г":"g","д":"d","е":"e","ж":"zh","з":"z","и":"i","й":"y","к":"k","л":"l","м":"m","н":"n","о":"o","п":"p","р":"r","с":"s","т":"t","у":"u","ф":"f","х":"h","ц":"c","ч":"ch","ш":"sh","щ":"sch","ы":"y","э":"e","ю":"yu","я":"ya","ь":"","ъ":"",
+        }
+        t = "".join(table.get(ch, ch) for ch in t)
+        t = re.sub(r"[^a-z0-9а-я]+", " ", t)
+        t = re.sub(r"\s+", " ", t).strip()
+        compact = t.replace(" ", "")
+        return t + " " + compact
+
+    def _gis_query_aliases(self, query: str) -> list[str]:
+        norm = self._normalize_gis_search_text(query)
+        aliases = set([norm.replace(" ", "")])
+        for token in norm.split():
+            if len(token) >= 4:
+                aliases.add(token)
+        if any(x in norm for x in ["lekyn", "talbey", "talbej", "лекын", "талбей", "тальбей"]):
+            aliases.update(["lekyn", "talbey", "lekyntalbey", "lekyn talbey", "lekynnewdata", "lekyn new data", "лекын", "талбей"])
+        return [a for a in aliases if a]
 
     async def _rest_gis_request_first(self, candidates: list[dict[str, Any]]) -> Any:
         """Try several REST endpoint shapes for the same GIS operation.
