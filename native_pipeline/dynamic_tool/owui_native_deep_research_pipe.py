@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.4.6-kb-discovery-first
+version: 0.4.7-kb-retrieval-fix
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe.
@@ -16,6 +16,7 @@ Design:
 - Fixes gis_search_layers fallback by adding _filter_gis_layers_locally.
 - Adds LLM-first intent routing for lazy fallback REST web/GIS helper injection, with keyword fallback.
 - Adds KB discovery-first policy: filename discovery before broad semantic evidence retrieval.
+- Fixes KB-only routing, prevents Russian "объект" from triggering GIS, and converts repeated KB filename searches into semantic evidence retrieval.
 """
 
 from __future__ import annotations
@@ -90,6 +91,8 @@ class Pipe:
             "KB_SEARCH_MAX_COUNT": 6,
             "MAX_KB_QUERY_CALLS": 3,
             "MAX_KB_SEARCH_CALLS": 2,
+            "KB_CONVERT_EXTRA_SEARCH_TO_QUERY": True,
+            "KB_CONVERT_LIST_AFTER_SEARCH_TO_QUERY": True,
             "KB_BROAD_QUERY_MIN_CHARS": 90,
             "KB_BROAD_QUERY_MIN_TERMS": 7,
             "TOOL_RESULT_MAX_CHARS": 30000,
@@ -132,7 +135,7 @@ class Pipe:
         self._debug(
             "initialized",
             {
-                "version": "0.4.6",
+                "version": "0.4.7",
                 "LLM_BASE_URL": self.valves.LLM_BASE_URL,
                 "LLM_MODEL": self.valves.LLM_MODEL,
             },
@@ -942,7 +945,11 @@ class Pipe:
                 current_messages.append(
                     {
                         "role": "user",
-                        "content": "You repeated the same tool calls. Provide the final answer from the evidence gathered so far.",
+                        "content": (
+                            "The last proposed tool calls were skipped by policy. "
+                            "If this is a KB/document task and discovery already found candidate KBs/files, "
+                            "do not call search_knowledge_files or list_knowledge_bases again; call query_knowledge_files with count 3-6 to retrieve evidence chunks."
+                        ),
                     }
                 )
                 continue
@@ -965,9 +972,8 @@ class Pipe:
                             {
                                 "role": "user",
                                 "content": (
-                                    "KB discovery is complete. For the next KB evidence step, derive short, focused "
-                                    "query_knowledge_files queries from the returned filenames/entities/snippets. "
-                                    "Avoid reusing the original broad user query. Use count between 3 and 6 unless coverage is clearly weak."
+                                    "KB discovery is complete. The next step must be evidence retrieval: call query_knowledge_files with count 3-6. "
+                                    "Derive the query from the returned filenames/entities/snippets. Do not call search_knowledge_files or list_knowledge_bases again unless query_knowledge_files returns insufficient evidence."
                                 ),
                             }
                         )
@@ -1131,9 +1137,19 @@ class Pipe:
     def _is_kb_search_tool_name(self, name: str) -> bool:
         return "search_knowledge_files" in str(name or "").lower()
 
+    def _is_kb_list_tool_name(self, name: str) -> bool:
+        n = str(name or "").lower()
+        return "list_knowledge_bases" in n or "search_knowledge_bases" in n
+
     def _is_kb_tool_name(self, name: str) -> bool:
         n = str(name or "").lower()
-        return self._is_kb_query_tool_name(n) or self._is_kb_search_tool_name(n) or "view_knowledge" in n or "view_file" in n
+        return (
+            self._is_kb_query_tool_name(n)
+            or self._is_kb_search_tool_name(n)
+            or self._is_kb_list_tool_name(n)
+            or "view_knowledge" in n
+            or "view_file" in n
+        )
 
     async def _apply_kb_tool_call_policy(
         self,
@@ -1143,45 +1159,74 @@ class Pipe:
         policy_counts: dict[str, Any],
         event_emitter,
     ) -> Optional[dict[str, Any]]:
-        """Apply KB-only discovery-first and cheap-query policy before execution."""
+        """Apply KB retrieval policy before execution.
+
+        Discovery-first is useful, but it must not dead-end at filenames/KB names.
+        After enough filename discovery, repeated search/list calls are converted
+        into semantic query_knowledge_files calls so the agent actually retrieves
+        evidence chunks.
+        """
         name = self._tool_call_name(tc)
         args = self._tool_call_args(tc)
         if not self._is_kb_tool_name(name):
+            return tc
+
+        # If the model tries to list KBs again after it already discovered relevant
+        # KB/file candidates, force the next step to be semantic evidence retrieval.
+        if self._is_kb_list_tool_name(name):
+            if (
+                getattr(self.valves, "KB_CONVERT_LIST_AFTER_SEARCH_TO_QUERY", True)
+                and policy_counts.get("kb_search", 0) > 0
+                and policy_counts.get("kb_query", 0) == 0
+                and self._has_tool_available("query_knowledge_files", tools_dict, extra_params)
+            ):
+                await self._emit(
+                    event_emitter,
+                    "🧭 KB policy: replacing post-discovery list_knowledge_bases with query_knowledge_files",
+                    done=False,
+                )
+                return await self._kb_query_replacement(
+                    tc, args, extra_params, policy_counts, event_emitter
+                )
             return tc
 
         if self._is_kb_query_tool_name(name):
             if (
                 getattr(self.valves, "KB_DISCOVERY_FIRST", True)
                 and not policy_counts.get("kb_discovery_seen")
+                and policy_counts.get("kb_search", 0) == 0
                 and self._has_tool_available("search_knowledge_files", tools_dict, extra_params)
                 and self._should_kb_discover_first(args)
             ):
                 search_args = self._kb_discovery_args(args)
                 policy_counts["kb_search"] = policy_counts.get("kb_search", 0) + 1
+                self._remember_kb_search_query(policy_counts, search_args)
                 await self._emit(
                     event_emitter,
-                    "🧭 KB discovery-first: replacing broad query_knowledge_files with search_knowledge_files",
+                    "🧭 KB discovery-first: replacing first broad query_knowledge_files with search_knowledge_files",
                     done=False,
                 )
                 return self._replace_tool_call_function(tc, "search_knowledge_files", search_args)
 
-            policy_counts["kb_query"] = policy_counts.get("kb_query", 0) + 1
-            max_calls = int(getattr(self.valves, "MAX_KB_QUERY_CALLS", 3))
-            if policy_counts["kb_query"] > max_calls:
-                await self._emit(
-                    event_emitter,
-                    f"⚠️ Skipping extra query_knowledge_files call after {max_calls} KB query call(s)",
-                    done=False,
-                )
-                return None
-            return await self._clamp_kb_count(
-                tc, args, int(getattr(self.valves, "KB_QUERY_MAX_COUNT", 6)), "query_knowledge_files", event_emitter
-            )
+            return await self._accept_kb_query_call(tc, args, policy_counts, event_emitter)
 
         if self._is_kb_search_tool_name(name):
             policy_counts["kb_search"] = policy_counts.get("kb_search", 0) + 1
+            self._remember_kb_search_query(policy_counts, args)
             max_calls = int(getattr(self.valves, "MAX_KB_SEARCH_CALLS", 2))
             if policy_counts["kb_search"] > max_calls:
+                if (
+                    getattr(self.valves, "KB_CONVERT_EXTRA_SEARCH_TO_QUERY", True)
+                    and self._has_tool_available("query_knowledge_files", tools_dict, extra_params)
+                ):
+                    await self._emit(
+                        event_emitter,
+                        f"🧭 KB policy: converting extra search_knowledge_files after {max_calls} search call(s) to query_knowledge_files",
+                        done=False,
+                    )
+                    return await self._kb_query_replacement(
+                        tc, args, extra_params, policy_counts, event_emitter
+                    )
                 await self._emit(
                     event_emitter,
                     f"⚠️ Skipping extra search_knowledge_files call after {max_calls} KB search call(s)",
@@ -1189,10 +1234,84 @@ class Pipe:
                 )
                 return None
             return await self._clamp_kb_count(
-                tc, args, int(getattr(self.valves, "KB_SEARCH_MAX_COUNT", 6)), "search_knowledge_files", event_emitter
+                tc,
+                args,
+                int(getattr(self.valves, "KB_SEARCH_MAX_COUNT", 6)),
+                "search_knowledge_files",
+                event_emitter,
             )
 
         return tc
+
+    async def _accept_kb_query_call(
+        self,
+        tc: dict[str, Any],
+        args: dict[str, Any],
+        policy_counts: dict[str, Any],
+        event_emitter,
+    ) -> Optional[dict[str, Any]]:
+        policy_counts["kb_query"] = policy_counts.get("kb_query", 0) + 1
+        max_calls = int(getattr(self.valves, "MAX_KB_QUERY_CALLS", 3))
+        if policy_counts["kb_query"] > max_calls:
+            await self._emit(
+                event_emitter,
+                f"⚠️ Skipping extra query_knowledge_files call after {max_calls} KB query call(s)",
+                done=False,
+            )
+            return None
+        return await self._clamp_kb_count(
+            tc,
+            args,
+            int(getattr(self.valves, "KB_QUERY_MAX_COUNT", 6)),
+            "query_knowledge_files",
+            event_emitter,
+        )
+
+    async def _kb_query_replacement(
+        self,
+        tc: dict[str, Any],
+        args: dict[str, Any],
+        extra_params: dict[str, Any],
+        policy_counts: dict[str, Any],
+        event_emitter,
+    ) -> Optional[dict[str, Any]]:
+        qargs = self._kb_query_args_from_previous_step(args, extra_params, policy_counts)
+        replacement = self._replace_tool_call_function(tc, "query_knowledge_files", qargs)
+        return await self._accept_kb_query_call(
+            replacement, qargs, policy_counts, event_emitter
+        )
+
+    def _remember_kb_search_query(
+        self, policy_counts: dict[str, Any], args: dict[str, Any]
+    ) -> None:
+        query = str((args or {}).get("query") or (args or {}).get("q") or "").strip()
+        if not query:
+            return
+        items = policy_counts.setdefault("kb_search_queries", [])
+        if isinstance(items, list) and query not in items:
+            items.append(query)
+
+    def _kb_query_args_from_previous_step(
+        self,
+        args: dict[str, Any],
+        extra_params: dict[str, Any],
+        policy_counts: dict[str, Any],
+    ) -> dict[str, Any]:
+        query = str((args or {}).get("query") or (args or {}).get("q") or "").strip()
+        if not query:
+            remembered = policy_counts.get("kb_search_queries")
+            if isinstance(remembered, list) and remembered:
+                query = " ".join(str(x) for x in remembered[-2:])
+        if not query:
+            query = self._latest_user_message(extra_params.get("__messages__") or [])
+        return {
+            "query": self._compact_kb_query(query),
+            "count": int(getattr(self.valves, "KB_QUERY_MAX_COUNT", 6)),
+        }
+
+    def _compact_kb_query(self, query: str, limit: int = 360) -> str:
+        query = re.sub(r"\s+", " ", str(query or "")).strip()
+        return query[:limit]
 
     def _should_kb_discover_first(self, args: dict[str, Any]) -> bool:
         if not isinstance(args, dict):
@@ -1304,6 +1423,18 @@ class Pipe:
         """
         if not (query or "").strip():
             return set()
+
+        # Hard override for explicit tool scopes. This prevents a router failure
+        # or a broad keyword such as Russian "объект" from injecting GIS/web helpers
+        # when the user explicitly says to use only KB/documents.
+        explicit_scope = self._explicit_tool_scope(query)
+        if explicit_scope == "kb":
+            await self._emit(event_emitter, "🧭 Explicit KB-only request: no web/GIS helpers", done=False)
+            return set()
+        if explicit_scope == "gis":
+            return {"gis"}
+        if explicit_scope == "web":
+            return {"web"}
 
         if getattr(self.valves, "USE_LLM_INTENT_ROUTER", True):
             routed = await self._llm_helper_tool_intent(
@@ -1434,8 +1565,6 @@ class Pipe:
             "карты",
             "слой",
             "слои",
-            "объект",
-            "объекты",
             "геодан",
             "пространствен",
         ]
@@ -1474,14 +1603,54 @@ class Pipe:
         return intents
 
     def _explicit_tool_scope(self, query: str) -> Optional[str]:
-        q = (query or "").lower()
+        q = (query or "").lower().replace("ё", "е")
+
+        # Strong explicit restrictions do not need an additional search verb.
+        kb_only_patterns = [
+            r"только\s+(?:в\s+)?баз(?:ах|ами|ы|е)?\s+знани",
+            r"пользу(?:йся|емся|ем)\s+только\s+баз",
+            r"только\s+(?:knowledge|kb|documents?|документ|фонд)",
+            r"only\s+(?:knowledge|kb|documents?)",
+            r"knowledge\s+bases?\s+only",
+        ]
+        if any(re.search(pat, q) for pat in kb_only_patterns):
+            return "kb"
+
+        gis_only_patterns = [
+            r"только\s+(?:в\s+)?(?:gis|гис|arcgis)",
+            r"only\s+(?:gis|arcgis)",
+        ]
+        if any(re.search(pat, q) for pat in gis_only_patterns):
+            return "gis"
+
+        web_only_patterns = [
+            r"только\s+(?:web|internet|интернет|веб)",
+            r"only\s+(?:web|internet)",
+        ]
+        if any(re.search(pat, q) for pat in web_only_patterns):
+            return "web"
+
+        # Softer scope detection: still require a search/use verb to avoid
+        # over-filtering ordinary mixed questions.
         asks_search = any(
-            x in q for x in ["поищи", "search", "найди", "искать", "посмотри"]
+            x in q
+            for x in [
+                "поищи",
+                "search",
+                "найди",
+                "искать",
+                "посмотри",
+                "смотри",
+                "пользуйся",
+                "используй",
+                "use",
+            ]
         )
         if not asks_search:
             return None
+
         has_gis = any(x in q for x in ["gis", "гис", "arcgis", "карта", "слой", "слои"])
-        has_kb = any(x in q for x in ["баз", "knowledge", "kb", "фонд", "документ"])
+        has_kb = any(x in q for x in ["баз", "knowledge", "kb", "фонд", "документ", "материал"])
         has_web = any(
             x in q
             for x in ["web", "internet", "интернет", "веб", "google", "гугл", "сети"]
