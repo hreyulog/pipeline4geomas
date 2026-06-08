@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.8.1-owui-kb-model-agent
+version: 0.8.3-owui-kb-model-citation-classes
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
@@ -43,7 +43,7 @@ from typing import Any, Optional, ClassVar
 import httpx
 from pydantic import BaseModel, Field
 
-VERSION = "0.8.2-owui-kb-model-routing-citations"
+VERSION = "0.8.3-owui-kb-model-citation-classes"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -894,6 +894,7 @@ If no reliable source is found, say "No data available for [X]".
 
         started = time.time()
         raw_response: Any = None
+        kb_citation_count = 0
         try:
             payload = self._build_openwebui_kb_model_payload(
                 model_id=model_id,
@@ -904,12 +905,15 @@ If no reliable source is found, say "No data available for [X]".
             content = self._extract_openwebui_model_text(raw_response).strip()
             if not content:
                 raise RuntimeError("OpenWebUI KB model returned empty content")
+            _sources_before = len(extra_params.get("__tool_sources__") or [])
             self._collect_openwebui_model_sources(
                 "openwebui_kb_model_agent",
                 {"task": task},
                 raw_response,
                 extra_params,
             )
+            _sources_after = len(extra_params.get("__tool_sources__") or [])
+            kb_citation_count = max(0, _sources_after - _sources_before)
             status = "completed"
             result_text = content
             await self._emit(
@@ -940,6 +944,14 @@ If no reliable source is found, say "No data available for [X]".
         packet["status"] = status
         packet["execution"] = "openwebui_model_agent"
         packet["model"] = model_id
+        packet["citation_source"] = "openwebui_model_response"
+        packet["citation_count"] = int(kb_citation_count)
+        if int(kb_citation_count) <= 0:
+            packet["citation_warning"] = (
+                "The delegated OpenWebUI KB model did not return machine-readable KB citations/sources. "
+                "Final synthesis must not cite KB/document claims with GIS or WEB citation numbers. "
+                "Treat KB-specific claims as uncited unless a real KB citation source is provided."
+            )
         packets = extra_params.setdefault("__specialist_packets__", [])
         if isinstance(packets, list):
             packets.append(packet)
@@ -1323,10 +1335,22 @@ If no reliable source is found, say "No data available for [X]".
 
         source_hint = ""
         if prepared_sources:
+            source_classes = sorted({
+                self._source_class_from_tool(s.get("tool") or "")
+                for s in prepared_sources
+            })
+            if "KB" not in source_classes:
+                kb_notice = (
+                    " No [KB] citation sources are available. Do not cite KB/document claims with "
+                    "[GIS], [WEB], or [OTHER] sources; mark them as not citable by available KB sources."
+                )
+            else:
+                kb_notice = ""
             source_hint = (
-                "\nCitation numbers will be provided in a following message. Use only those numbers; "
-                "do not invent source numbers. If a packet mentions facts without an available citation, "
-                "either cite the closest provided source or mark the claim as not fully cited."
+                "\nCitation numbers will be provided in a following message with evidence-class labels. "
+                "Use only those numbers; do not invent source numbers. Respect evidence classes: "
+                "[KB] for knowledge-base/document claims, [GIS] for spatial/GIS claims, [WEB] for public web claims."
+                + kb_notice
             )
 
         system = self._format_prompt("""
@@ -1345,7 +1369,9 @@ Final review rules:
 6. Quantitative values must be copied exactly from packets/sources. Do not round, convert, or change values unless explicitly shown.
 7. Resolve conflicts explicitly: supported / contradicted / not verified / partially verified.
 8. Cite factual claims with the provided citation numbers only. Do not invent citation numbers.
-9. Produce a clean final report. Do not mention internal packet JSON, routing iterations, or tool loop mechanics.
+9. Citation class discipline is mandatory: [KB] sources may support only KB/document claims; [GIS] sources may support only GIS/spatial claims; [WEB] sources may support only public web/current claims. Never use GIS or WEB citation numbers to support KB/document claims, application claims, fund-material claims, or claims that something is absent/present in the KB.
+10. If no [KB] citation sources are provided, clearly state that the KB agent did not return machine-readable KB citations and mark KB/document findings as not citable by available KB sources. Do not borrow GIS/WEB citations for the KB section.
+11. Produce a clean final report. Do not mention internal packet JSON, routing iterations, or tool loop mechanics.
 """.strip())
         user = (
             f"Original user request (authoritative):\n{user_query}\n\n"
@@ -3138,6 +3164,16 @@ Final review rules:
             "query": query,
         }
 
+    def _source_class_from_tool(self, tool_name: Any) -> str:
+        n = str(tool_name or "").lower()
+        if any(x in n for x in ["openwebui_kb_model", "knowledge", "native_kb", "kb_agent"]):
+            return "KB"
+        if any(x in n for x in ["gis", "arcgis", "layer", "project"]):
+            return "GIS"
+        if any(x in n for x in ["web", "rest_web", "search_web", "fetch_url", "url"]):
+            return "WEB"
+        return "OTHER"
+
     def _prepare_sources(
         self, sources: list[dict[str, Any]], query: str = ""
     ) -> list[dict[str, Any]]:
@@ -3163,6 +3199,7 @@ Final review rules:
             if key in seen:
                 continue
             seen.add(key)
+            s["source_class"] = self._source_class_from_tool(s.get("tool") or "")
             s["ref_id"] = len(out) + 1
             out.append(s)
             if len(out) >= int(getattr(self.valves, "SOURCE_MAX_ITEMS", 12)):
@@ -3174,11 +3211,18 @@ Final review rules:
     ) -> list[dict[str, Any]]:
         if not sources:
             return messages
+        source_classes = {str(s.get("source_class") or self._source_class_from_tool(s.get("tool") or "")) for s in sources}
         lines = [
-            "Use these citation numbers for inline citations. Cite only claims supported by snippets. Do not create a separate Sources section."
+            "Use these citation numbers for inline citations. Cite only claims supported by snippets. Do not create a separate Sources section.",
+            "Citation class labels are binding: [KB] supports only KB/document claims; [GIS] supports only GIS/spatial claims; [WEB] supports only web/public claims. Never cross-cite across evidence classes.",
         ]
+        if "KB" not in source_classes:
+            lines.append(
+                "NO_KB_CITATION_SOURCES_AVAILABLE: do not cite application, fund-material, or other KB/document claims with GIS/WEB/OTHER citation numbers."
+            )
         for s in sources:
-            line = f"[{s['ref_id']}] {s.get('title', 'Source')}"
+            klass = str(s.get("source_class") or self._source_class_from_tool(s.get("tool") or ""))
+            line = f"[{s['ref_id']}] [{klass}] {s.get('title', 'Source')}"
             if s.get("snippet"):
                 line += " — " + truncate_text(s.get("snippet"), 520)
             lines.append(line)
