@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.3.4-source-relevance-cleanup
+version: 0.3.5-gis-16-tools
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe version. Do not upload the mixin patch by itself.
@@ -71,7 +71,7 @@ class Pipe:
                 "If GIS/ArcGIS tools are available, use the GIS workflow: identify project, inspect project summary/layers, then query feature/attribute/attachment data when available. "
                 "Do not stop at project metadata if the user asks for geospatial interpretation.\n"
                 "When you need a tool, use native tool calls only. Never print <tool_call> blocks in the final answer.\n"
-                "REST KB/Web/GIS agent capabilities are exposed as ordinary native tools, for example rest_kb_search, rest_web_search, rest_gis_list_projects, and rest_gis_api_request when available. Decide yourself whether the current request needs KB, Web, GIS, or a combination; do not wait for a separate preflight router. "
+                "REST KB/Web/GIS agent capabilities are exposed as ordinary native tools. GIS is exposed as a set of dedicated gis_* tools, not only a generic API request. Decide yourself whether the current request needs KB, Web, GIS, or a combination; do not wait for a separate preflight router. "
                 "Do not use notes, memory, tasks, automations, calendar, or image tools unless the user explicitly asks for those capabilities; for research prefer knowledge, web, and GIS tools. If citation numbers are provided, cite factual claims inline with [1], [2], using only the provided citation numbers. If evidence is incomplete or a tool is unavailable, say so explicitly. Answer in the user's language."
             ),
             # Tool loop guardrails
@@ -127,7 +127,7 @@ class Pipe:
         self.id = "owui-native-deep-research"
         self.name = "OWUI Native Deep Research"
         self.valves = self.Valves()
-        self._debug("initialized", {"version": "0.3.4", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
+        self._debug("initialized", {"version": "0.3.5", "LLM_BASE_URL": self.valves.LLM_BASE_URL, "LLM_MODEL": self.valves.LLM_MODEL})
 
     def pipes(self):
         return [{"id": self.id, "name": self.name}]
@@ -576,6 +576,27 @@ class Pipe:
                     add(item.get("content") or item.get("text") or item.get("document"), item.get("metadata"), item.get("score"))
         return chunks
 
+    async def _rest_gis_request_first(self, candidates: list[dict[str, Any]]) -> Any:
+        """Try several REST endpoint shapes for the same GIS operation.
+
+        The GIS service in this deployment is REST api_server, while the public
+        repos contain MCP/tool wrappers. Endpoint names may differ slightly
+        between deployments, so each dedicated gis_* tool tries a small list of
+        common endpoint variants before failing. This gives the model explicit
+        tools while preserving compatibility with the existing REST server.
+        """
+        errors = []
+        for cand in candidates:
+            method = str(cand.get("method") or "POST").upper()
+            path = str(cand.get("path") or "")
+            payload = cand.get("payload") or {}
+            try:
+                return await self._rest_gis_request(method, path, json_body=payload)
+            except Exception as exc:
+                errors.append(f"{method} {path}: {type(exc).__name__}: {truncate_text(exc, 180)}")
+                continue
+        raise RuntimeError("All GIS endpoint candidates failed: " + " | ".join(errors[:6]))
+
     def _rest_normalize_web_results(self, data: Any) -> list[dict[str, Any]]:
         candidates: list[Any] = []
         if isinstance(data, dict):
@@ -688,7 +709,7 @@ class Pipe:
             for name, tool in rest_tools.items():
                 if name not in tools:
                     tools[name] = tool
-            await self._emit(event_emitter, "🧩 Injected REST agent tools into native loop: rest_kb_search, rest_web_search, rest_gis_list_projects, rest_gis_api_request", done=False)
+            await self._emit(event_emitter, "🧩 Injected REST agent tools into native loop: rest_kb_search, rest_web_search + 16 gis_* tools", done=False)
 
         # Backward-compatible fallbacks if explicitly needed. Avoid duplicates when
         # the new REST agent tools are already present.
@@ -850,71 +871,179 @@ class Pipe:
             results = await self._rest_web_agent(query, token, __event_emitter__)
             return {"results": results[: max(1, int(count))], "note": "REST web search via OpenWebUI /api/v1/retrieval/process/web/search"}
 
-        async def rest_gis_list_projects(__event_emitter__=None):
-            """List GIS/ArcGIS projects through the REST GIS server."""
-            results = await self._rest_gis_agent("list projects", __event_emitter__)
-            return {"results": results, "note": "REST GIS /list_projects; metadata only unless followed by rest_gis_api_request"}
+        def c(method: str, path: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+            return {"method": method, "path": path, "payload": payload or {}}
 
-        async def rest_gis_api_request(endpoint: str, payload: Optional[dict[str, Any]] = None, method: str = "POST"):
-            """Call a GIS REST endpoint after project discovery."""
-            data = await self._rest_gis_request(method.upper(), endpoint, json_body=payload or {})
-            return {"endpoint": endpoint, "method": method.upper(), "data": data}
+        async def gis_openapi():
+            """Return GIS REST OpenAPI schema if the api_server exposes it."""
+            return await self._rest_gis_request_first([
+                c("GET", "/openapi.json"),
+                c("GET", "/api/openapi.json"),
+            ])
+
+        async def gis_list_projects():
+            """List available GIS/ArcGIS projects."""
+            return await self._rest_gis_request_first([
+                c("POST", "/list_projects"),
+                c("GET", "/list_projects"),
+                c("POST", "/projects"),
+                c("GET", "/projects"),
+            ])
+
+        async def gis_get_project(project_id: str):
+            """Get project metadata/details by project_id."""
+            payload = {"project_id": project_id, "id": project_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_project", payload),
+                c("POST", "/project", payload),
+                c("GET", f"/projects/{project_id}"),
+            ])
+
+        async def gis_get_project_summary(project_id: str):
+            """Get project summary: layers count, extent, attachments, service metadata."""
+            payload = {"project_id": project_id, "id": project_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_project_summary", payload),
+                c("POST", "/project_summary", payload),
+                c("GET", f"/projects/{project_id}/summary"),
+            ])
+
+        async def gis_list_layers(project_id: str):
+            """List layers in a GIS project."""
+            payload = {"project_id": project_id, "id": project_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/list_layers", payload),
+                c("POST", "/get_layers", payload),
+                c("POST", "/layers", payload),
+                c("GET", f"/projects/{project_id}/layers"),
+            ])
+
+        async def gis_get_layer(project_id: str, layer_id: str):
+            """Get layer metadata/schema by project_id and layer_id."""
+            payload = {"project_id": project_id, "layer_id": layer_id, "id": layer_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_layer", payload),
+                c("POST", "/layer_info", payload),
+                c("GET", f"/projects/{project_id}/layers/{layer_id}"),
+            ])
+
+        async def gis_query_layer_features(project_id: str, layer_id: str, where: str = "1=1", limit: int = 50, out_fields: str = "*"):
+            """Query features/attributes from a project layer."""
+            payload = {"project_id": project_id, "layer_id": layer_id, "where": where, "limit": limit, "out_fields": out_fields}
+            return await self._rest_gis_request_first([
+                c("POST", "/query_layer_features", payload),
+                c("POST", "/query_layer", payload),
+                c("POST", "/layer_features", payload),
+                c("GET", f"/projects/{project_id}/layers/{layer_id}/query", payload),
+            ])
+
+        async def gis_get_feature(project_id: str, layer_id: str, feature_id: str):
+            """Get one GIS feature by id/object id."""
+            payload = {"project_id": project_id, "layer_id": layer_id, "feature_id": feature_id, "object_id": feature_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_feature", payload),
+                c("POST", "/feature", payload),
+                c("GET", f"/projects/{project_id}/layers/{layer_id}/features/{feature_id}"),
+            ])
+
+        async def gis_get_layer_statistics(project_id: str, layer_id: str, field: Optional[str] = None):
+            """Get statistics/summary for layer attributes."""
+            payload = {"project_id": project_id, "layer_id": layer_id, "field": field}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_layer_statistics", payload),
+                c("POST", "/layer_statistics", payload),
+                c("POST", "/statistics", payload),
+                c("GET", f"/projects/{project_id}/layers/{layer_id}/statistics", payload),
+            ])
+
+        async def gis_list_attachments(project_id: str, layer_id: Optional[str] = None, feature_id: Optional[str] = None):
+            """List GIS project/layer/feature attachments."""
+            payload = {"project_id": project_id, "layer_id": layer_id, "feature_id": feature_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/list_attachments", payload),
+                c("POST", "/attachments", payload),
+                c("GET", f"/projects/{project_id}/attachments", payload),
+            ])
+
+        async def gis_get_attachment(project_id: str, attachment_id: str, layer_id: Optional[str] = None, feature_id: Optional[str] = None):
+            """Get attachment metadata/content reference."""
+            payload = {"project_id": project_id, "attachment_id": attachment_id, "layer_id": layer_id, "feature_id": feature_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_attachment", payload),
+                c("POST", "/attachment", payload),
+                c("GET", f"/attachments/{attachment_id}", payload),
+            ])
+
+        async def gis_search_projects(query: str):
+            """Search projects by name/id/description."""
+            payload = {"query": query, "q": query}
+            return await self._rest_gis_request_first([
+                c("POST", "/search_projects", payload),
+                c("POST", "/find_projects", payload),
+                c("GET", "/projects/search", payload),
+            ])
+
+        async def gis_search_layers(project_id: str, query: str):
+            """Search layers in a project by name/type/fields."""
+            payload = {"project_id": project_id, "query": query, "q": query}
+            return await self._rest_gis_request_first([
+                c("POST", "/search_layers", payload),
+                c("POST", "/find_layers", payload),
+                c("GET", f"/projects/{project_id}/layers/search", payload),
+            ])
+
+        async def gis_get_project_extent(project_id: str):
+            """Get project spatial extent / bounding box / CRS."""
+            payload = {"project_id": project_id, "id": project_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_project_extent", payload),
+                c("POST", "/project_extent", payload),
+                c("GET", f"/projects/{project_id}/extent"),
+            ])
+
+        async def gis_get_project_metadata(project_id: str):
+            """Get raw project metadata, service urls, CRS, layers, attachments flags."""
+            payload = {"project_id": project_id, "id": project_id}
+            return await self._rest_gis_request_first([
+                c("POST", "/get_project_metadata", payload),
+                c("POST", "/project_metadata", payload),
+                c("POST", "/metadata", payload),
+                c("GET", f"/projects/{project_id}/metadata"),
+            ])
+
+        async def gis_api_request(endpoint: str, payload: Optional[dict[str, Any]] = None, method: str = "POST"):
+            """Generic GIS REST endpoint call for endpoints not covered by dedicated tools."""
+            return await self._rest_gis_request(method.upper(), endpoint, json_body=payload or {})
+
+        def tool(name: str, desc: str, props: dict[str, Any], required: Optional[list[str]], fn):
+            schema = {"type": "object", "properties": props}
+            if required:
+                schema["required"] = required
+            return {"spec": {"name": name, "description": desc, "parameters": schema}, "callable": fn}
+
+        string = lambda desc: {"type": "string", "description": desc}
+        integer = lambda desc, default=None: {"type": "integer", "description": desc, **({"default": default} if default is not None else {})}
+        obj = lambda desc: {"type": "object", "description": desc, "default": {}}
 
         return {
-            "rest_kb_search": {
-                "spec": {
-                    "name": "rest_kb_search",
-                    "description": "Search internal/fund/project knowledge collections via OWUI REST retrieval. Use for KB, фондовые данные, internal documents, reports, project documentation, geological criteria from documents.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string", "description": "Specific search query for the knowledge base."},
-                            "count": {"type": "integer", "default": 8, "description": "Maximum returned chunks."},
-                        },
-                        "required": ["query"],
-                    },
-                },
-                "callable": rest_kb_search,
-            },
-            "rest_web_search": {
-                "spec": {
-                    "name": "rest_web_search",
-                    "description": "Search public web via OpenWebUI REST web-search endpoint. Use for current/public/external facts or when KB evidence is insufficient.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string", "description": "Web search query."},
-                            "count": {"type": "integer", "default": 5},
-                        },
-                        "required": ["query"],
-                    },
-                },
-                "callable": rest_web_search,
-            },
-            "rest_gis_list_projects": {
-                "spec": {
-                    "name": "rest_gis_list_projects",
-                    "description": "List GIS/ArcGIS projects from the GIS REST server. Use when the request needs GIS, maps, layers, project metadata, spatial data, or ArcGIS context.",
-                    "parameters": {"type": "object", "properties": {}},
-                },
-                "callable": rest_gis_list_projects,
-            },
-            "rest_gis_api_request": {
-                "spec": {
-                    "name": "rest_gis_api_request",
-                    "description": "Call a GIS REST endpoint to inspect project/layers/features/attachments after discovering available endpoints/projects. Prefer after rest_gis_list_projects.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "endpoint": {"type": "string", "description": "Endpoint path, e.g. /list_projects or another GIS REST path."},
-                            "payload": {"type": "object", "default": {}},
-                            "method": {"type": "string", "enum": ["GET", "POST"], "default": "POST"},
-                        },
-                        "required": ["endpoint"],
-                    },
-                },
-                "callable": rest_gis_api_request,
-            },
+            "rest_kb_search": tool("rest_kb_search", "Search internal/fund/project knowledge collections via OWUI REST retrieval. Use for KB, фондовые данные, internal documents, reports, project documentation, geological criteria from documents.", {"query": string("Specific search query for the knowledge base."), "count": integer("Maximum returned chunks.", 8)}, ["query"], rest_kb_search),
+            "rest_web_search": tool("rest_web_search", "Search public web via OpenWebUI REST web-search endpoint. Use for current/public/external facts or when KB evidence is insufficient.", {"query": string("Web search query."), "count": integer("Maximum returned sources.", 5)}, ["query"], rest_web_search),
+            "gis_openapi": tool("gis_openapi", "Inspect GIS REST OpenAPI schema to discover exact endpoint names available on this deployment.", {}, [], gis_openapi),
+            "gis_list_projects": tool("gis_list_projects", "List available GIS/ArcGIS projects.", {}, [], gis_list_projects),
+            "gis_get_project": tool("gis_get_project", "Get project metadata/details by project_id.", {"project_id": string("GIS project id, e.g. LekynTalbey or lekyn_new_data.")}, ["project_id"], gis_get_project),
+            "gis_get_project_summary": tool("gis_get_project_summary", "Get project summary: layers count, extent, attachments and service metadata.", {"project_id": string("GIS project id.")}, ["project_id"], gis_get_project_summary),
+            "gis_list_layers": tool("gis_list_layers", "List GIS layers in a project.", {"project_id": string("GIS project id.")}, ["project_id"], gis_list_layers),
+            "gis_get_layer": tool("gis_get_layer", "Get layer metadata/schema by project_id and layer_id.", {"project_id": string("GIS project id."), "layer_id": string("Layer id/name.")}, ["project_id", "layer_id"], gis_get_layer),
+            "gis_query_layer_features": tool("gis_query_layer_features", "Query layer features/attributes. Use for geology/geochemistry/wells/faults/anomalies layers after listing layers.", {"project_id": string("GIS project id."), "layer_id": string("Layer id/name."), "where": string("Attribute filter; default 1=1."), "limit": integer("Maximum features.", 50), "out_fields": string("Comma-separated fields or *.")}, ["project_id", "layer_id"], gis_query_layer_features),
+            "gis_get_feature": tool("gis_get_feature", "Get one GIS feature by feature_id/object_id.", {"project_id": string("GIS project id."), "layer_id": string("Layer id/name."), "feature_id": string("Feature/object id.")}, ["project_id", "layer_id", "feature_id"], gis_get_feature),
+            "gis_get_layer_statistics": tool("gis_get_layer_statistics", "Get statistics/summary for layer attributes.", {"project_id": string("GIS project id."), "layer_id": string("Layer id/name."), "field": string("Optional field name.")}, ["project_id", "layer_id"], gis_get_layer_statistics),
+            "gis_list_attachments": tool("gis_list_attachments", "List project/layer/feature attachments.", {"project_id": string("GIS project id."), "layer_id": string("Optional layer id/name."), "feature_id": string("Optional feature id.")}, ["project_id"], gis_list_attachments),
+            "gis_get_attachment": tool("gis_get_attachment", "Get attachment metadata/content reference.", {"project_id": string("GIS project id."), "attachment_id": string("Attachment id."), "layer_id": string("Optional layer id/name."), "feature_id": string("Optional feature id.")}, ["project_id", "attachment_id"], gis_get_attachment),
+            "gis_search_projects": tool("gis_search_projects", "Search GIS projects by name/id/description.", {"query": string("Search query, e.g. Лекын-Тальбейская.")}, ["query"], gis_search_projects),
+            "gis_search_layers": tool("gis_search_layers", "Search layers in a project by name/type/field.", {"project_id": string("GIS project id."), "query": string("Layer search query, e.g. faults, geology, geochemistry, wells.")}, ["project_id", "query"], gis_search_layers),
+            "gis_get_project_extent": tool("gis_get_project_extent", "Get project spatial extent / bounding box / CRS.", {"project_id": string("GIS project id.")}, ["project_id"], gis_get_project_extent),
+            "gis_get_project_metadata": tool("gis_get_project_metadata", "Get raw project metadata, service URLs, CRS, layers and attachment flags.", {"project_id": string("GIS project id.")}, ["project_id"], gis_get_project_metadata),
+            "gis_api_request": tool("gis_api_request", "Generic GIS REST endpoint call for endpoints not covered by dedicated tools.", {"endpoint": string("Endpoint path, e.g. /list_projects."), "payload": obj("JSON payload."), "method": {"type": "string", "enum": ["GET", "POST"], "default": "POST"}}, ["endpoint"], gis_api_request),
         }
 
     # ------------------------- fallback tools -------------------------
