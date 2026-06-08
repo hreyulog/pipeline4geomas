@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.6.2-main-orchestrated-specialists
+version: 0.6.3-kb-scoped-query
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
@@ -30,7 +30,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 
-VERSION = "0.6.2-main-orchestrated-specialists"
+VERSION = "0.6.3-kb-scoped-query"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -76,6 +76,11 @@ class Pipe:
             "EMIT_OPENWEBUI_CITATION_EVENTS": True,
             "SOURCE_MAX_ITEMS": 12,
             "SOURCE_MIN_SNIPPET_CHARS": 30,
+            "KB_SEARCH_FILES_MAX_COUNT": 5,
+            "KB_QUERY_MAX_COUNT": 5,
+            "KB_AUTO_SCOPE_QUERY_FROM_FILE_SEARCH": True,
+            "KB_AUTO_SCOPE_MAX_KNOWLEDGE_IDS": 3,
+            "KB_AUTO_SCOPE_MAX_FILE_IDS": 8,
             "INJECT_REST_AGENT_TOOLS": True,
             "REST_PREFLIGHT_WEB_ENDPOINT": "/api/v1/retrieval/process/web/search",
         }
@@ -279,7 +284,7 @@ If a GIS tool returns a markdown map link, use it exactly as-is in your response
 2. Knowledge base access — two distinct modes:
    a. LIST/BROWSE files → call **search_knowledge_files** with NO semantic query. Return the file list as-is. Do not run semantic search for this task.
    b. ANSWER A QUESTION about content → use query_knowledge_files() with relevant keywords. Max 5 sources per query. Expand search gradually from broad to specific.
-First, discover knowledge base ID and filenames in it, may be it should be enough to answer.
+First, discover knowledge base ID and filenames in it, may be it should be enough to answer. After search_knowledge_files returns relevant files, use the returned knowledge_id/file_id scope for query_knowledge_files whenever the tool schema supports it.
 3. ONLY if GIS data is explicitly requested for a specific object, Data Cube, modeling, or study cards → use GIS tools / knowledge graph.
 4. search_web → only if knowledge base returned nothing.
 5. sub_agent → only when >5 tool calls are needed.
@@ -740,6 +745,10 @@ If no reliable source is found, say "No data available for [X]".
         if not tool:
             return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": f"Tool {tool_name!r} not found"}
 
+        args, kb_note = self._prepare_kb_tool_args(tool_name, args, tool, extra_params)
+        if kb_note:
+            await self._emit(event_emitter, kb_note, done=False)
+
         await self._emit(event_emitter, f"🛠️ Running tool: {tool_name}" + (f" — args: {truncate_text(json.dumps(args, ensure_ascii=False), 300)}" if args else ""), done=False)
         try:
             if tool.get("direct"):
@@ -771,6 +780,10 @@ If no reliable source is found, say "No data available for [X]".
                 result = await self._call_function_with_supported_args(fn, clean_args, extra_params)
 
             text = self._stringify(result)
+            if self._is_kb_file_search_tool_name(tool_name, tool):
+                scope_note = self._remember_kb_file_search_scope(result, extra_params)
+                if scope_note:
+                    await self._emit(event_emitter, scope_note, done=False)
             if tool_name not in {"kb_agent", "gis_agent", "web_agent"}:
                 self._collect_sources(tool_name, args, result, text, extra_params)
             await self._emit(event_emitter, f"✅ Tool finished: {tool_name} ({time.time() - started:.1f}s)", done=False)
@@ -779,6 +792,201 @@ If no reliable source is found, say "No data available for [X]".
             self._debug("tool_failed", {"tool": tool_name, "error": f"{type(exc).__name__}: {exc}"})
             await self._emit(event_emitter, f"❌ Tool failed: {tool_name}: {type(exc).__name__}", done=False)
             return {"tool_call_id": tool_call_id, "tool_name": tool_name, "content": f"Error executing {tool_name}: {type(exc).__name__}"}
+
+
+    # ------------------------------------------------------------------
+    # KB scoping helpers
+    # ------------------------------------------------------------------
+
+    def _tool_properties(self, tool: Any) -> dict[str, Any]:
+        spec = tool.get("spec") if isinstance(tool, dict) else None
+        props = ((spec or {}).get("parameters") or {}).get("properties") or {}
+        return props if isinstance(props, dict) else {}
+
+    def _tool_name_blob(self, name: str, tool: Any = None) -> str:
+        blob = str(name or "").lower()
+        spec = tool.get("spec") if isinstance(tool, dict) else None
+        if isinstance(spec, dict):
+            blob += " " + str(spec.get("name") or "").lower()
+            blob += " " + str(spec.get("description") or "").lower()
+        return blob
+
+    def _is_kb_query_tool_name(self, name: str, tool: Any = None) -> bool:
+        return "query_knowledge_files" in self._tool_name_blob(name, tool)
+
+    def _is_kb_file_search_tool_name(self, name: str, tool: Any = None) -> bool:
+        return "search_knowledge_files" in self._tool_name_blob(name, tool)
+
+    def _kb_scope_arg_keys(self) -> tuple[str, ...]:
+        return (
+            "knowledge_id", "knowledge_ids", "knowledge_base_id", "knowledge_base_ids",
+            "collection_id", "collection_ids", "collection_name", "collection_names",
+            "database_id", "database_ids", "db_id", "db_ids", "kb_id", "kb_ids",
+            "file_id", "file_ids", "document_id", "document_ids",
+        )
+
+    def _has_kb_scope_args(self, args: dict[str, Any]) -> bool:
+        for key in self._kb_scope_arg_keys():
+            value = (args or {}).get(key)
+            if value not in (None, "", [], {}):
+                return True
+        return False
+
+    def _limit_kb_count(self, args: dict[str, Any], max_count: int) -> tuple[dict[str, Any], bool]:
+        if not isinstance(args, dict):
+            return {}, False
+        out = dict(args)
+        changed = False
+        for key in ("count", "limit", "top_k", "k"):
+            if key not in out:
+                continue
+            try:
+                value = int(out.get(key))
+            except Exception:
+                continue
+            if value > max_count:
+                out[key] = max_count
+                changed = True
+        return out, changed
+
+    def _prepare_kb_tool_args(self, tool_name: str, args: dict[str, Any], tool: Any, extra_params: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        out = dict(args or {})
+        notes: list[str] = []
+        if self._is_kb_file_search_tool_name(tool_name, tool):
+            out, changed = self._limit_kb_count(out, int(getattr(self.valves, "KB_SEARCH_FILES_MAX_COUNT", 5)))
+            if changed:
+                notes.append(f"⚖️ Reduced KB file-search count to {getattr(self.valves, 'KB_SEARCH_FILES_MAX_COUNT', 5)}")
+
+        if self._is_kb_query_tool_name(tool_name, tool):
+            out, changed = self._limit_kb_count(out, int(getattr(self.valves, "KB_QUERY_MAX_COUNT", 5)))
+            if changed:
+                notes.append(f"⚖️ Reduced KB query count to {getattr(self.valves, 'KB_QUERY_MAX_COUNT', 5)}")
+            if getattr(self.valves, "KB_AUTO_SCOPE_QUERY_FROM_FILE_SEARCH", True) and not self._has_kb_scope_args(out):
+                injected = self._inject_last_kb_search_scope(out, tool, extra_params)
+                if injected:
+                    notes.append(injected)
+        return out, " | ".join(notes)
+
+    def _inject_last_kb_search_scope(self, args: dict[str, Any], tool: Any, extra_params: dict[str, Any]) -> str:
+        scope = extra_params.get("__last_kb_file_search_scope__") or {}
+        if not isinstance(scope, dict):
+            return ""
+        props = self._tool_properties(tool)
+        if not props:
+            return ""
+
+        knowledge_ids = list(scope.get("knowledge_ids") or [])[: int(getattr(self.valves, "KB_AUTO_SCOPE_MAX_KNOWLEDGE_IDS", 3))]
+        file_ids = list(scope.get("file_ids") or [])[: int(getattr(self.valves, "KB_AUTO_SCOPE_MAX_FILE_IDS", 8))]
+
+        injected: list[str] = []
+        if file_ids:
+            if "file_ids" in props:
+                args["file_ids"] = file_ids
+                injected.append(f"file_ids={len(file_ids)}")
+            elif "file_id" in props:
+                args["file_id"] = file_ids[0]
+                injected.append("file_id=1")
+            elif "document_ids" in props:
+                args["document_ids"] = file_ids
+                injected.append(f"document_ids={len(file_ids)}")
+            elif "document_id" in props:
+                args["document_id"] = file_ids[0]
+                injected.append("document_id=1")
+
+        if knowledge_ids:
+            if "knowledge_ids" in props:
+                args["knowledge_ids"] = knowledge_ids
+                injected.append(f"knowledge_ids={len(knowledge_ids)}")
+            elif "knowledge_id" in props:
+                args["knowledge_id"] = knowledge_ids[0]
+                injected.append("knowledge_id=1")
+            elif "knowledge_base_ids" in props:
+                args["knowledge_base_ids"] = knowledge_ids
+                injected.append(f"knowledge_base_ids={len(knowledge_ids)}")
+            elif "knowledge_base_id" in props:
+                args["knowledge_base_id"] = knowledge_ids[0]
+                injected.append("knowledge_base_id=1")
+            elif "collection_ids" in props:
+                args["collection_ids"] = knowledge_ids
+                injected.append(f"collection_ids={len(knowledge_ids)}")
+            elif "collection_id" in props:
+                args["collection_id"] = knowledge_ids[0]
+                injected.append("collection_id=1")
+            elif "database_ids" in props:
+                args["database_ids"] = knowledge_ids
+                injected.append(f"database_ids={len(knowledge_ids)}")
+            elif "database_id" in props:
+                args["database_id"] = knowledge_ids[0]
+                injected.append("database_id=1")
+            elif "kb_ids" in props:
+                args["kb_ids"] = knowledge_ids
+                injected.append(f"kb_ids={len(knowledge_ids)}")
+            elif "kb_id" in props:
+                args["kb_id"] = knowledge_ids[0]
+                injected.append("kb_id=1")
+
+        return "🎯 Scoped query_knowledge_files from previous search_knowledge_files: " + ", ".join(injected) if injected else ""
+
+    def _remember_kb_file_search_scope(self, raw: Any, extra_params: dict[str, Any]) -> str:
+        parsed = raw
+        if isinstance(parsed, str):
+            try:
+                parsed = json.loads(parsed)
+            except Exception:
+                return ""
+
+        knowledge_ids: list[str] = []
+        file_ids: list[str] = []
+        file_names: list[str] = []
+        knowledge_names: list[str] = []
+
+        def add_unique(bucket: list[str], value: Any, limit: int = 20) -> None:
+            text = str(value or "").strip()
+            if text and text not in bucket and len(bucket) < limit:
+                bucket.append(text)
+
+        def walk(obj: Any, depth: int = 0) -> None:
+            if depth > 6:
+                return
+            if isinstance(obj, list):
+                for item in obj[:50]:
+                    walk(item, depth + 1)
+                return
+            if not isinstance(obj, dict):
+                return
+
+            has_file_context = any(k in obj for k in ("filename", "file_name", "name", "source", "knowledge_id", "knowledge_name"))
+            for key in ("knowledge_id", "knowledge_base_id", "collection_id", "database_id", "kb_id"):
+                if obj.get(key):
+                    add_unique(knowledge_ids, obj.get(key))
+            for key in ("file_id", "document_id"):
+                if obj.get(key):
+                    add_unique(file_ids, obj.get(key))
+            if has_file_context and obj.get("id") and not str(obj.get("id")).startswith("http"):
+                add_unique(file_ids, obj.get("id"))
+            for key in ("filename", "file_name", "name", "source", "document_name"):
+                if obj.get(key):
+                    add_unique(file_names, obj.get(key))
+            for key in ("knowledge_name", "collection_name", "database_name"):
+                if obj.get(key):
+                    add_unique(knowledge_names, obj.get(key))
+
+            for key in ("results", "files", "items", "data", "documents", "sources", "metadata"):
+                if key in obj:
+                    walk(obj.get(key), depth + 1)
+
+        walk(parsed)
+        if not knowledge_ids and not file_ids:
+            return ""
+        scope = {
+            "knowledge_ids": knowledge_ids,
+            "file_ids": file_ids,
+            "file_names": file_names,
+            "knowledge_names": knowledge_names,
+            "updated_at": time.time(),
+        }
+        extra_params["__last_kb_file_search_scope__"] = scope
+        return f"📌 Remembered KB search scope: {len(knowledge_ids)} knowledge_id(s), {len(file_ids)} file/document id(s)"
 
     # ------------------------------------------------------------------
     # Filtering / routing
