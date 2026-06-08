@@ -16,6 +16,7 @@ The repository keeps only the current canonical pipeline files in the working tr
     |-- dynamic_tool/
     |   `-- owui_native_deep_research_pipe.py
     `-- multiagent/
+        |-- openwebui_native_delegate_agent_tools.py
         `-- owui_native_deep_research_multiagent.py
 ```
 
@@ -32,6 +33,9 @@ The repository keeps only the current canonical pipeline files in the working tr
 
 - `native_pipeline/multiagent/owui_native_deep_research_multiagent.py`  
   Native Open WebUI multi-agent research pipe with main-agent routing, specialist agents, KB-scoped querying, citations, and OpenWebUI model specialist support. Current version: `0.9.4-mainagentyulong-openwebui-router`.
+
+- `native_pipeline/multiagent/openwebui_native_delegate_agent_tools.py`  
+  OpenWebUI native delegate tools for a main-agent plus KB/GIS/Web specialist model setup. Current source: `openwebui_native_delegate_agent_tools_v5_1_stream_fix_final.py`.
 
 ## Requirements
 
@@ -55,6 +59,7 @@ Each historical source snapshot was committed as a separate version step:
 - Native pipeline: `v001` through `v006`
 - Dynamic tool pipeline: `v007`, `v008`, `v010` through `v015`, `v017` through `v022`, `v024` through `v031`, `v033` through `v042`, and `0.4.3` through `0.4.7`
 - Multiagent pipeline: initial multi-agent snapshots, `0.6.0` through `0.9.0`, `0.9.2`, `0.9.3`, and `0.9.4`
+- Delegate agent tools: `v5.1 stream fix final`
 
 Use Git history to inspect a specific file's version history:
 
@@ -63,6 +68,7 @@ git log --oneline -- external_pipeline/owui_deep_research_langgraph_pipeline.py
 git log --oneline -- native_pipeline/owui_native_deep_research_pipe.py
 git log --oneline -- native_pipeline/dynamic_tool/owui_native_deep_research_pipe.py
 git log --oneline -- native_pipeline/multiagent/owui_native_deep_research_multiagent.py
+git log --oneline -- native_pipeline/multiagent/openwebui_native_delegate_agent_tools.py
 ```
 
 To view or restore a historical version:
