@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.7.5-kb-agent-autonomy
+version: 0.8.1-owui-kb-model-agent
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
@@ -15,17 +15,17 @@ Design:
 - Agent interaction UI shows main_agent → specialist task handoff and specialist → main_agent result packet summary.
 - Specialists return structured result packets to main_agent instead of final user-facing reports.
 - A dedicated main-agent final review step re-reads the original question and integrates specialist packets into one final report.
-- KB agent UI shows search_knowledge_files/query_knowledge_files query, count, and scope details.
-- KB agent is fully autonomous: the pipeline does not inject KB scope, remembered IDs, or synthetic working-memory notes into KB queries.
-- Underlying OpenWebUI/native helper tools are retained, but exposed only inside specialists.
-- KB agent uses the user-provided geology analyst prompt.
-- KB query scoping is agent-controlled: kb_agent chooses broad or explicit scope only from the real tool context and tool schema.
+- KB agent is delegated to an OpenWebUI model agent (default: skilledagentyulong).
+- The pipe no longer exposes KB underlying tools to kb_agent and no longer simulates a KB tool loop.
+- GIS and Web specialists keep the previous tool-loop implementation unchanged.
+- No automatic KB scope injection, no remembered KB IDs, no synthetic working-memory notes.
 - No legacy single-agent prompt block.
 
-Changes in 0.7.5:
-- Removed KB auto-scope injection flags and helper logic.
-- Removed synthetic KB_WORKING_MEMORY_FOR_NEXT_QUERY notes after file search.
-- kb_agent now relies only on its prompt, actual tool results, and tool schemas to choose broad vs scoped queries.
+Changes in 0.8.1:
+- Replaced the internal kb_agent specialist with a clean OpenWebUI model-agent call.
+- Default KB model id: skilledagentyulong.
+- Removed KB tool_ids/tool schema plumbing from the kb_agent delegation path.
+- Preserved gis_agent and web_agent behavior.
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ from typing import Any, Optional, ClassVar
 import httpx
 from pydantic import BaseModel, Field
 
-VERSION = "0.8.0-native-kb-agent"
+VERSION = "0.8.1-owui-kb-model-agent"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -91,13 +91,10 @@ class Pipe:
             "EMIT_OPENWEBUI_CITATION_EVENTS": True,
             "SOURCE_MAX_ITEMS": 12,
             "SOURCE_MIN_SNIPPET_CHARS": 30,
-            "KB_SEARCH_FILES_MAX_COUNT": 20,
-            "KB_QUERY_MAX_COUNT": 10,
-            "NATIVE_KB_MODEL": "",  # empty = use LLM_MODEL; must be a real OWUI model, not this pipe id
-            "NATIVE_KB_CHAT_ENDPOINTS": "/api/chat/completions,/api/v1/chat/completions,/chat/completions",
-            "NATIVE_KB_STRICT_NO_SIMULATED_FALLBACK": True,
-            "NATIVE_KB_TIMEOUT_SECONDS": 240.0,
-            "NATIVE_KB_TOOL_IDS": "",  # optional comma-separated native KB tool ids; empty = infer from loaded KB tools
+            "KB_AGENT_MODEL_ID": "skilledagentyulong",
+            "KB_AGENT_CHAT_ENDPOINTS": "/api/chat/completions,/api/v1/chat/completions,/chat/completions",
+            "KB_AGENT_TIMEOUT_SECONDS": 300.0,
+            "KB_AGENT_REQUIRE_OWUI": True,
             "INJECT_REST_AGENT_TOOLS": True,
             "REST_PREFLIGHT_WEB_ENDPOINT": "/api/v1/retrieval/process/web/search",
             "AGENT_HISTORY_ENABLED": True,
@@ -565,7 +562,7 @@ Core rules:
 4. Never call GIS unless the user explicitly asks for GIS, maps, coordinates, layers, spatial analysis, Data Cube, modeling, or study cards.
 5. Never call web if the user forbids web or asks to use knowledge bases only.
 6. Use web_agent only for public/current/broad external information or when KB evidence is insufficient and web is allowed.
-7. For KB tasks, do not rewrite the task into a rigid workflow and do not solve the KB task yourself. Call kb_agent with the user's original request as the primary task and put only source restrictions in constraints. Let kb_agent perform its own discovery → search_knowledge_files → scoped-or-broad query_knowledge_files → analysis loop.
+7. For KB tasks, do not rewrite the task into a rigid workflow and do not solve the KB task yourself. Call kb_agent with the user's original request as the primary task and put only source restrictions in constraints. kb_agent is an OpenWebUI model agent and owns its own native knowledge workflow.
 8. If only one specialist is available because of an explicit scope, call that specialist once first. After it returns, preserve its evidence and citations; only lightly organize the final answer. Do not reinterpret unsupported facts.
 9. Do not mix objects. Treat filenames and source metadata as evidence boundaries.
 10. Specialist tools return structured result packets. After collecting them, stop routing and let the dedicated final synthesis step integrate the packets. Do not attempt to write the user-facing final report inside the routing loop.
@@ -575,54 +572,31 @@ Core rules:
 """.strip())
 
     def _kb_agent_prompt(self) -> str:
-        # Native KB agent prompt. The native OpenWebUI/agent executor owns tool use,
-        # retrieval state, stopping, and citations. The pipe only delegates the task.
+        # This prompt is sent as an additional delegation instruction to the
+        # OpenWebUI KB model agent. The model's own system prompt, skills,
+        # builtin knowledge tool, native function calling, citations, and
+        # stopping behavior remain owned by OpenWebUI.
         return self._format_prompt("""
-You are kb_agent: a native, self-contained geology knowledge-base agent.
+You are being called as kb_agent inside a larger multi-agent geology pipeline.
 Date: {{CURRENT_DATETIME}}
 Language: always match the user's language.
 
-Domain boundary:
-- Use ONLY knowledge-base / document / file evidence.
-- Do NOT use GIS, web, public internet, maps, or external memory inside kb_agent.
-- Internal knowledge is allowed only to formulate better KB queries. It is never evidence.
-- Every factual claim must be supported by KB/document evidence or marked as not verified.
+Your task class is knowledge-base / document evidence.
+Use the OpenWebUI model's own native knowledge capabilities, citations, and tool behavior.
+The outer pipe will not inject KB scope, will not pass KB tool schemas, and will not simulate a KB search/query/view loop.
 
-Execution model:
-- You run as a native agent. You own your tool use, reading strategy, stopping criteria, and final report.
-- The outer pipe will not inject scope, auto-select files, run a simulated KB loop, or decide when evidence is enough.
-- Stop calling tools once you have enough evidence to answer the task. Do not keep searching for variants after relevant files are found.
+Respect the router constraints exactly.
+If the constraints say to use only knowledge bases / only KB / только базами знаний / только БЗ / 只用知识库, do not use web, GIS, maps, or public internet.
 
-Search and reading discipline:
-- Start with high-signal searches using the full object name, license number, applicant, document title, or key geological terms.
-- Do not split a full object name into one-word searches unless full-name searches return nothing useful.
-- Do not repeat near-duplicate searches.
-- Use filenames, document metadata, knowledge-base names, and source boundaries as evidence boundaries.
-- Never mix data from different objects or documents without explicitly saying so.
+For comparison tasks, prefer this evidence structure:
+1. Identify application/license/project documents.
+2. Identify fund/archive/historical documents.
+3. Extract claims from the application first.
+4. Verify each claim against fund/archive materials.
+5. Return a comparison matrix with status: confirmed / contradicted / partially confirmed / not verified by KB sources.
 
-For comparison / verification tasks:
-1. Classify evidence into document classes, for example:
-   A) application / license / project documents,
-   B) fund / archive / historical materials,
-   C) reference literature,
-   D) uncertain or irrelevant files.
-2. Extract application claims first: parameter, value, source file, evidence snippet.
-3. Then verify each claim against fund/archive materials.
-4. Mark each item as: confirmed / contradicted / partially confirmed / not found in KB.
-5. Return an evidence matrix before prose when the task asks for comparison.
-
-Required output quality:
-- Be concise but technically complete.
-- Quantitative data should be in Markdown tables.
-- Preserve exact values, dates, license numbers, coordinates, units, category names, and source filenames.
-- If evidence is missing, write: "No data available for [X]" or "Not verified by KB sources".
-- Cite sources using the native citation format provided by the KB tools / OpenWebUI.
-- Do not cite unsupported packet text, memory, or your own assumptions.
-
-Reference KB hints when relevant:
-- "Медные месторождения" — Cu deposits.
-- "Золотые и серебряные месторождения (Au, Ag)" — Au/Ag deposits.
-- "Справочная литература" — mandatory first source class for geological definitions or term verification.
+Every factual claim must be supported by native OpenWebUI citations or explicitly marked as not verified by KB sources.
+Do not mention the outer pipe, packets, routing internals, or implementation details.
 """.strip())
 
     def _gis_agent_prompt(self) -> str:
@@ -764,18 +738,16 @@ If no reliable source is found, say "No data available for [X]".
         extra_params: dict[str, Any],
         scope: Optional[str] = None,
     ) -> dict[str, Any]:
-        kb_tools = self._underlying_tools_for_specialist(underlying_tools, "kb")
         gis_tools = self._underlying_tools_for_specialist(underlying_tools, "gis")
         web_tools = self._underlying_tools_for_specialist(underlying_tools, "web")
 
         async def kb_agent(
             task: str, constraints: str = "", expected_output: str = ""
         ) -> str:
-            return await self._run_native_kb_agent(
+            return await self._run_openwebui_kb_model_agent(
                 task=task,
                 constraints=constraints,
                 expected_output=expected_output,
-                tools_dict=kb_tools,
                 extra_params=extra_params,
             )
 
@@ -835,7 +807,7 @@ If no reliable source is found, say "No data available for [X]".
         all_agents = {
             "kb_agent": agent_tool(
                 "kb_agent",
-                "Use only knowledge-base/document tools. Pass the original user request and source constraints; kb_agent plans and runs its own discovery/search/query/analyze loop.",
+                "Delegate the KB/document task to the configured OpenWebUI model agent. The pipe does not simulate KB tool use.",
                 kb_agent,
             ),
             "gis_agent": agent_tool(
@@ -853,24 +825,26 @@ If no reliable source is found, say "No data available for [X]".
             return {f"{scope}_agent": all_agents[f"{scope}_agent"]}
         return all_agents
 
-    async def _run_native_kb_agent(
+    async def _run_openwebui_kb_model_agent(
         self,
         *,
         task: str,
         constraints: str,
         expected_output: str,
-        tools_dict: dict[str, Any],
         extra_params: dict[str, Any],
     ) -> str:
-        """Delegate kb_agent to OpenWebUI/native agent execution only.
+        """Delegate kb_agent to a configured OpenWebUI model agent.
 
-        No simulated specialist tool-loop is used here. If a native OpenWebUI
-        chat/agent executor is unavailable, the returned packet reports that
-        failure explicitly; it never falls back to _run_tool_loop().
+        This is intentionally clean: no KB underlying tools are exposed here,
+        no OpenAI tool schema is built, no search/query/view loop is simulated,
+        and no KB scope is injected. OpenWebUI owns the selected model's native
+        function-calling, builtin knowledge, skills, citations, and stopping.
         """
         agent_name = "kb_agent"
         event_emitter = extra_params.get("__event_emitter__")
         interaction_id = self._next_agent_interaction_id(extra_params)
+        model_id = str(getattr(self.valves, "KB_AGENT_MODEL_ID", "skilledagentyulong") or "skilledagentyulong").strip()
+
         self._append_agents_history_dialogue(
             extra_params,
             {
@@ -881,7 +855,8 @@ If no reliable source is found, say "No data available for [X]".
                 "task": task,
                 "constraints": constraints,
                 "expected_output": expected_output,
-                "execution": "native_openwebui_agent_only",
+                "execution": "openwebui_model_agent",
+                "model": model_id,
             },
         )
         await self._emit_agent_handoff(
@@ -894,17 +869,19 @@ If no reliable source is found, say "No data available for [X]".
         )
         await self._emit(
             event_emitter,
-            f"🤖 {agent_name} native started ({len(tools_dict)} KB tool(s) available)",
+            f"🤖 {agent_name} delegated to OpenWebUI model: {model_id}",
             done=False,
         )
 
         original_request = str(extra_params.get("__latest_user_query__") or "").strip()
         user_content = (
             f"Original user request (authoritative):\n{original_request or task}\n\n"
-            f"Router note / specialist task:\n{task}\n\n"
+            f"Router note / KB task:\n{task}\n\n"
             f"Constraints:\n{constraints or 'None'}\n\n"
-            f"Expected output:\n{expected_output or 'Complete the KB task with cited document evidence.'}\n\n"
-            "You are running as the native kb_agent. Use only KB/document tools and stop when enough evidence exists."
+            f"Expected output:\n{expected_output or 'Return a source-cited KB/document evidence report.'}\n\n"
+            "You are the configured OpenWebUI KB model agent. Use your own native "
+            "knowledge/citation capabilities. The outer pipe is not providing KB tool schemas "
+            "and will not run KB search/query/view loops for you."
         )
         messages = [
             {"role": "system", "content": self._kb_agent_prompt()},
@@ -915,31 +892,35 @@ If no reliable source is found, say "No data available for [X]".
         started = time.time()
         raw_response: Any = None
         try:
-            payload = self._build_native_kb_payload(
+            payload = self._build_openwebui_kb_model_payload(
+                model_id=model_id,
                 messages=messages,
-                tools_dict=tools_dict,
                 extra_params=extra_params,
             )
-            raw_response = await self._native_kb_chat_completion(payload, extra_params)
-            content = self._extract_native_agent_text(raw_response).strip()
+            raw_response = await self._openwebui_kb_model_chat_completion(payload, extra_params)
+            content = self._extract_openwebui_model_text(raw_response).strip()
             if not content:
-                raise RuntimeError("Native KB agent returned empty content")
-            self._collect_sources("native_kb_agent", {"task": task}, raw_response, content, extra_params)
+                raise RuntimeError("OpenWebUI KB model returned empty content")
+            self._collect_sources("openwebui_kb_model_agent", {"task": task}, raw_response, content, extra_params)
             status = "completed"
             result_text = content
             await self._emit(
                 event_emitter,
-                f"✅ {agent_name} native done ({time.time() - started:.1f}s)",
+                f"✅ {agent_name} OpenWebUI model done ({time.time() - started:.1f}s)",
                 done=False,
             )
         except Exception as exc:
-            status = "native_failed_no_simulated_fallback"
+            status = "openwebui_model_failed_no_kb_loop_fallback"
             result_text = (
-                f"Native KB agent failed and simulated fallback is disabled: "
+                "OpenWebUI KB model agent failed and the internal KB tool-loop fallback is disabled: "
                 f"{type(exc).__name__}: {truncate_text(str(exc), int(getattr(self.valves, 'UI_ERROR_MAX_CHARS', 900)))}"
             )
-            await self._emit(event_emitter, f"❌ {agent_name} native failed; no simulated fallback", done=False)
-            self._debug("native_kb_agent_failed", result_text)
+            await self._emit(
+                event_emitter,
+                f"❌ {agent_name} OpenWebUI model failed; no KB loop fallback",
+                done=False,
+            )
+            self._debug("openwebui_kb_model_agent_failed", result_text)
 
         packet = self._make_specialist_result_packet(
             agent_name=agent_name,
@@ -949,7 +930,8 @@ If no reliable source is found, say "No data available for [X]".
             result_text=result_text,
         )
         packet["status"] = status
-        packet["execution"] = "native_openwebui_agent_only"
+        packet["execution"] = "openwebui_model_agent"
+        packet["model"] = model_id
         packets = extra_params.setdefault("__specialist_packets__", [])
         if isinstance(packets, list):
             packets.append(packet)
@@ -962,7 +944,8 @@ If no reliable source is found, say "No data available for [X]".
                 "interaction_id": str(interaction_id),
                 "status": status,
                 "summary": packet.get("summary") or result_text,
-                "execution": "native_openwebui_agent_only",
+                "execution": "openwebui_model_agent",
+                "model": model_id,
             },
         )
         await self._emit_agent_return(
@@ -973,67 +956,48 @@ If no reliable source is found, say "No data available for [X]".
         )
         return json.dumps(packet, ensure_ascii=False, indent=2)
 
-    def _build_native_kb_payload(
+    def _build_openwebui_kb_model_payload(
         self,
         *,
+        model_id: str,
         messages: list[dict[str, Any]],
-        tools_dict: dict[str, Any],
         extra_params: dict[str, Any],
     ) -> dict[str, Any]:
         metadata = dict(extra_params.get("__metadata__") or {})
-        tool_ids = self._native_kb_tool_ids(tools_dict)
-        metadata["tool_ids"] = tool_ids
-        metadata["native_kb_agent"] = True
-        metadata["source_scope"] = "knowledge_base_only"
+        metadata["kb_agent_delegate"] = True
+        metadata["execution"] = "openwebui_model_agent"
+        metadata["source_scope"] = "knowledge_base_model_agent"
         chat_id = extra_params.get("__chat_id__")
         message_id = extra_params.get("__message_id__")
         if chat_id:
             metadata.setdefault("chat_id", chat_id)
         if message_id:
             metadata.setdefault("parent_message_id", message_id)
-        model = str(getattr(self.valves, "NATIVE_KB_MODEL", "") or self.valves.LLM_MODEL)
-        payload: dict[str, Any] = {
-            "model": model,
+        return {
+            "model": model_id,
             "messages": self._normalize_messages_for_provider(messages),
             "stream": False,
             "metadata": metadata,
-            "tool_ids": tool_ids,
             "files": list(extra_params.get("__files__") or []),
         }
-        # Many OWUI native routes read tool ids from metadata, while some read a
-        # top-level field. Keep both identical; do not pass simulated OpenAI
-        # tools because native execution owns tool orchestration.
-        return payload
 
-    def _native_kb_tool_ids(self, tools_dict: dict[str, Any]) -> list[str]:
-        configured = str(getattr(self.valves, "NATIVE_KB_TOOL_IDS", "") or "").strip()
-        if configured:
-            return [x.strip() for x in configured.split(",") if x.strip()]
-        ids: list[str] = []
-        for key, tool in (tools_dict or {}).items():
-            for value in (key, (tool.get("id") if isinstance(tool, dict) else None)):
-                text = str(value or "").strip()
-                if text and text not in ids:
-                    ids.append(text)
-        return ids
-
-    async def _native_kb_chat_completion(
+    async def _openwebui_kb_model_chat_completion(
         self, payload: dict[str, Any], extra_params: dict[str, Any]
     ) -> Any:
         errors: list[str] = []
         request = extra_params.get("__request__")
         if request is not None:
             try:
-                return await self._native_kb_chat_completion_internal(payload, extra_params)
+                return await self._openwebui_kb_model_chat_completion_internal(payload, extra_params)
             except Exception as exc:
                 errors.append(f"internal: {type(exc).__name__}: {truncate_text(str(exc), 500)}")
         try:
-            return await self._native_kb_chat_completion_rest(payload, extra_params)
+            return await self._openwebui_kb_model_chat_completion_rest(payload, extra_params)
         except Exception as exc:
             errors.append(f"rest: {type(exc).__name__}: {truncate_text(str(exc), 500)}")
-        raise RuntimeError("Native KB agent unavailable; " + " | ".join(errors))
+        raise RuntimeError("OpenWebUI KB model agent unavailable; " + " | ".join(errors))
 
-    async def _native_kb_chat_completion_internal(
+    async def _openwebui_kb_model_chat_completion_internal(
         self, payload: dict[str, Any], extra_params: dict[str, Any]
     ) -> Any:
         request = extra_params.get("__request__")
@@ -1055,12 +1019,12 @@ If no reliable source is found, say "No data available for [X]".
                 errors.append(f"{module_name}.{fn_name}: import {type(exc).__name__}")
                 continue
             try:
-                return await self._call_native_chat_function(fn, request, payload, user)
+                return await self._call_openwebui_chat_function(fn, request, payload, user)
             except Exception as exc:
                 errors.append(f"{module_name}.{fn_name}: {type(exc).__name__}: {truncate_text(str(exc), 300)}")
-        raise RuntimeError("No internal native chat executor succeeded: " + " | ".join(errors))
+        raise RuntimeError("No internal OpenWebUI chat executor succeeded: " + " | ".join(errors))
 
-    async def _call_native_chat_function(self, fn, request: Any, payload: dict[str, Any], user: Any) -> Any:
+    async def _call_openwebui_chat_function(self, fn, request: Any, payload: dict[str, Any], user: Any) -> Any:
         sig = None
         try:
             sig = inspect.signature(fn)
@@ -1086,8 +1050,6 @@ If no reliable source is found, say "No data available for [X]".
                 kwargs["bypass_filter"] = True
             if accepts_var or "bypass_model_access_control" in params:
                 kwargs["bypass_model_access_control"] = True
-            # If the function does not expose a named payload parameter, use a
-            # positional payload call for small wrappers such as fn(form_data).
             if not any(k in kwargs for k in ("form_data", "body", "payload", "data")):
                 try:
                     return await self._maybe_await(fn(payload))
@@ -1099,10 +1061,10 @@ If no reliable source is found, say "No data available for [X]".
         except TypeError:
             return await self._maybe_await(fn(payload))
 
-    async def _native_kb_chat_completion_rest(
+    async def _openwebui_kb_model_chat_completion_rest(
         self, payload: dict[str, Any], extra_params: dict[str, Any]
     ) -> Any:
-        base = self._native_owui_base_url(extra_params)
+        base = self._openwebui_base_url(extra_params)
         if not base:
             raise RuntimeError("OWUI_BASE_URL is empty and request.base_url is unavailable")
         token = self._rest_resolve_token(extra_params.get("__user__"))
@@ -1114,11 +1076,11 @@ If no reliable source is found, say "No data available for [X]".
             headers["Authorization"] = f"Bearer {token}"
         endpoints = [
             x.strip()
-            for x in str(getattr(self.valves, "NATIVE_KB_CHAT_ENDPOINTS", "") or "").split(",")
+            for x in str(getattr(self.valves, "KB_AGENT_CHAT_ENDPOINTS", "") or "").split(",")
             if x.strip()
         ] or ["/api/chat/completions"]
         errors: list[str] = []
-        async with httpx.AsyncClient(timeout=float(getattr(self.valves, "NATIVE_KB_TIMEOUT_SECONDS", 240.0))) as client:
+        async with httpx.AsyncClient(timeout=float(getattr(self.valves, "KB_AGENT_TIMEOUT_SECONDS", 300.0))) as client:
             for endpoint in endpoints:
                 url = base.rstrip("/") + (endpoint if endpoint.startswith("/") else "/" + endpoint)
                 try:
@@ -1128,9 +1090,9 @@ If no reliable source is found, say "No data available for [X]".
                     errors.append(f"{endpoint}: HTTP {resp.status_code}: {truncate_text(resp.text, 500)}")
                 except Exception as exc:
                     errors.append(f"{endpoint}: {type(exc).__name__}: {truncate_text(str(exc), 300)}")
-        raise RuntimeError("No REST native chat endpoint succeeded: " + " | ".join(errors))
+        raise RuntimeError("No REST OpenWebUI chat endpoint succeeded: " + " | ".join(errors))
 
-    def _native_owui_base_url(self, extra_params: dict[str, Any]) -> str:
+    def _openwebui_base_url(self, extra_params: dict[str, Any]) -> str:
         configured = str(getattr(self.valves, "OWUI_BASE_URL", "") or "").strip()
         if configured:
             return configured.rstrip("/")
@@ -1140,7 +1102,7 @@ If no reliable source is found, say "No data available for [X]".
         except Exception:
             return ""
 
-    def _extract_native_agent_text(self, raw: Any) -> str:
+    def _extract_openwebui_model_text(self, raw: Any) -> str:
         if raw is None:
             return ""
         if isinstance(raw, str):
@@ -1160,7 +1122,7 @@ If no reliable source is found, say "No data available for [X]".
                 if isinstance(value, str):
                     return value
                 if isinstance(value, dict):
-                    nested = self._extract_native_agent_text(value)
+                    nested = self._extract_openwebui_model_text(value)
                     if nested:
                         return nested
         messages = raw.get("messages") or []
