@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.6.5-compact-ui
+version: 0.6.6-agent-interaction-ui
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
@@ -11,6 +11,7 @@ Design:
 - Specialists receive the original user request and maintain per-chat history_dialogue.
 - Four independent dialogue histories are kept: main_agent, kb_agent, gis_agent, web_agent.
 - Compact UI status mode reduces noisy per-tool start/finish messages.
+- Agent interaction UI shows main_agent → specialist task handoff and specialist → main_agent result summary.
 - Underlying OpenWebUI/native helper tools are retained, but exposed only inside specialists.
 - KB agent uses the user-provided geology analyst prompt.
 - No legacy single-agent prompt block.
@@ -32,7 +33,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 
-VERSION = "0.6.5-compact-ui"
+VERSION = "0.6.6-agent-interaction-ui"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -96,6 +97,10 @@ class Pipe:
             "UI_SHOW_COUNT_REDUCTION_NOTES": False,
             "UI_SHOW_KB_SCOPE_REMEMBER_NOTES": True,
             "UI_SHOW_REST_HELPER_INJECTION": False,
+            "UI_SHOW_AGENT_INTERACTIONS": True,
+            "UI_AGENT_TASK_MAX_CHARS": 320,
+            "UI_AGENT_CONSTRAINTS_MAX_CHARS": 180,
+            "UI_AGENT_RESULT_MAX_CHARS": 520,
         }
 
         def __getattr__(self, name: str) -> Any:
@@ -636,6 +641,15 @@ If no reliable source is found, say "No data available for [X]".
         extra_params: dict[str, Any],
     ) -> str:
         event_emitter = extra_params.get("__event_emitter__")
+        interaction_id = self._next_agent_interaction_id(extra_params)
+        await self._emit_agent_handoff(
+            event_emitter,
+            interaction_id=interaction_id,
+            agent_name=agent_name,
+            task=task,
+            constraints=constraints,
+            expected_output=expected_output,
+        )
         await self._emit(event_emitter, f"🤖 {agent_name} started ({len(tools_dict)} tools)", done=False)
         original_request = str(extra_params.get("__latest_user_query__") or "").strip()
         user_content = (
@@ -655,7 +669,9 @@ If no reliable source is found, say "No data available for [X]".
             event_emitter=event_emitter,
             max_iterations=int(self.valves.SPECIALIST_MAX_ITERATIONS),
         )
-        return result.get("content") or "No response produced."
+        content = result.get("content") or "No response produced."
+        await self._emit_agent_return(event_emitter, interaction_id=interaction_id, agent_name=agent_name, result_text=content)
+        return content
 
     # ------------------------------------------------------------------
     # REST helper tools
@@ -1669,6 +1685,71 @@ If no reliable source is found, say "No data available for [X]".
             return f"🛠️ {tool_name}"
         arg_text = truncate_text(json.dumps(args, ensure_ascii=False), int(getattr(self.valves, "UI_TOOL_ARGS_MAX_CHARS", 90)))
         return f"🛠️ {tool_name} {arg_text}"
+
+    def _next_agent_interaction_id(self, extra_params: dict[str, Any]) -> int:
+        current = int(extra_params.get("__agent_interaction_count__") or 0) + 1
+        extra_params["__agent_interaction_count__"] = current
+        return current
+
+    def _agent_short_name(self, agent_name: str) -> str:
+        name = str(agent_name or "agent")
+        return name.replace("_agent", "")
+
+    async def _emit_agent_handoff(
+        self,
+        emitter,
+        *,
+        interaction_id: int,
+        agent_name: str,
+        task: str,
+        constraints: str = "",
+        expected_output: str = "",
+    ) -> None:
+        if not getattr(self.valves, "UI_SHOW_AGENT_INTERACTIONS", True):
+            return
+        agent = self._agent_short_name(agent_name)
+        task_text = truncate_text(task, int(getattr(self.valves, "UI_AGENT_TASK_MAX_CHARS", 320)))
+        parts = [f"📨 #{interaction_id} main_agent → {agent}_agent", f"task: {task_text}"]
+        if constraints:
+            parts.append(
+                "constraints: "
+                + truncate_text(constraints, int(getattr(self.valves, "UI_AGENT_CONSTRAINTS_MAX_CHARS", 180)))
+            )
+        if expected_output and self._ui_verbose():
+            parts.append("expected: " + truncate_text(expected_output, 180))
+        await self._emit(emitter, " | ".join(parts), done=False)
+
+    async def _emit_agent_return(self, emitter, *, interaction_id: int, agent_name: str, result_text: str) -> None:
+        if not getattr(self.valves, "UI_SHOW_AGENT_INTERACTIONS", True):
+            return
+        agent = self._agent_short_name(agent_name)
+        summary = self._summarize_agent_result_for_ui(result_text)
+        await self._emit(emitter, f"📤 #{interaction_id} {agent}_agent → main_agent | result: {summary}", done=False)
+
+    def _summarize_agent_result_for_ui(self, text: str) -> str:
+        raw = str(text or "").strip()
+        if not raw:
+            return "No response produced."
+        lines = [re.sub(r"\s+", " ", line).strip() for line in raw.splitlines()]
+        lines = [line for line in lines if line]
+
+        selected: list[str] = []
+        for line in lines:
+            # Prefer headings and strong summary-like lines.
+            if line.startswith("#") or line.lower().startswith(("вывод", "итог", "summary", "result", "conclusion")):
+                selected.append(line.lstrip("# ").strip())
+            if len(selected) >= 3:
+                break
+        if not selected:
+            # Fallback to the first non-empty lines, while skipping huge markdown table separators.
+            for line in lines:
+                if set(line.replace(" ", "")) <= {"|", "-", ":"}:
+                    continue
+                selected.append(line)
+                if len(selected) >= 2:
+                    break
+        summary = " / ".join(selected) if selected else raw
+        return truncate_text(summary, int(getattr(self.valves, "UI_AGENT_RESULT_MAX_CHARS", 520)))
 
     async def _emit_kb_note(self, emitter, note: str) -> None:
         text = str(note or "")
