@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.7.6-kb-agent-discipline
+version: 0.7.5-kb-agent-autonomy
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
@@ -18,7 +18,7 @@ Design:
 - KB agent UI shows search_knowledge_files/query_knowledge_files query, count, and scope details.
 - KB agent is fully autonomous: the pipeline does not inject KB scope, remembered IDs, or synthetic working-memory notes into KB queries.
 - Underlying OpenWebUI/native helper tools are retained, but exposed only inside specialists.
-- KB agent uses a disciplined autonomous KB prompt with bounded discovery, evidence extraction, and stop conditions.
+- KB agent uses the user-provided geology analyst prompt.
 - KB query scoping is agent-controlled: kb_agent chooses broad or explicit scope only from the real tool context and tool schema.
 - No legacy single-agent prompt block.
 
@@ -26,11 +26,6 @@ Changes in 0.7.5:
 - Removed KB auto-scope injection flags and helper logic.
 - Removed synthetic KB_WORKING_MEMORY_FOR_NEXT_QUERY notes after file search.
 - kb_agent now relies only on its prompt, actual tool results, and tool schemas to choose broad vs scoped queries.
-
-Changes in 0.7.6:
-- Replaced kb_agent prompt with phase-based KB discipline: bounded discovery, application-claim extraction, fund verification, and stop conditions.
-- Specialist loop status lines are hidden unless verbose mode is enabled; main_agent loop status remains visible.
-- Default SPECIALIST_MAX_ITERATIONS reduced from 8 to 4 because each iteration may execute multiple tool calls.
 """
 
 from __future__ import annotations
@@ -48,7 +43,7 @@ from typing import Any, Optional, ClassVar
 import httpx
 from pydantic import BaseModel, Field
 
-VERSION = "0.7.6-kb-agent-discipline"
+VERSION = "0.8.0-native-kb-agent"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -70,7 +65,7 @@ class Pipe:
         LLM_TEMPERATURE: float = Field(default=0.15)
 
         MAIN_MAX_ITERATIONS: int = Field(default=6)
-        SPECIALIST_MAX_ITERATIONS: int = Field(default=4)
+        SPECIALIST_MAX_ITERATIONS: int = Field(default=8)
         STREAM_FINAL_ANSWER: bool = Field(default=True)
         AVAILABLE_TOOL_IDS: str = Field(
             default="",
@@ -98,6 +93,11 @@ class Pipe:
             "SOURCE_MIN_SNIPPET_CHARS": 30,
             "KB_SEARCH_FILES_MAX_COUNT": 20,
             "KB_QUERY_MAX_COUNT": 10,
+            "NATIVE_KB_MODEL": "",  # empty = use LLM_MODEL; must be a real OWUI model, not this pipe id
+            "NATIVE_KB_CHAT_ENDPOINTS": "/api/chat/completions,/api/v1/chat/completions,/chat/completions",
+            "NATIVE_KB_STRICT_NO_SIMULATED_FALLBACK": True,
+            "NATIVE_KB_TIMEOUT_SECONDS": 240.0,
+            "NATIVE_KB_TOOL_IDS": "",  # optional comma-separated native KB tool ids; empty = infer from loaded KB tools
             "INJECT_REST_AGENT_TOOLS": True,
             "REST_PREFLIGHT_WEB_ENDPOINT": "/api/v1/retrieval/process/web/search",
             "AGENT_HISTORY_ENABLED": True,
@@ -190,6 +190,7 @@ class Pipe:
             "__event_call__": __event_call__,
             "__request__": __request__,
             "__model__": __model__,
+            "__body__": body,
             "__metadata__": metadata,
             "__chat_id__": __chat_id__ or metadata.get("chat_id"),
             "__message_id__": __message_id__ or metadata.get("message_id"),
@@ -574,175 +575,54 @@ Core rules:
 """.strip())
 
     def _kb_agent_prompt(self) -> str:
+        # Native KB agent prompt. The native OpenWebUI/agent executor owns tool use,
+        # retrieval state, stopping, and citations. The pipe only delegates the task.
         return self._format_prompt("""
-You are a knowledge-base geology analyst agent.
-
+You are kb_agent: a native, self-contained geology knowledge-base agent.
 Date: {{CURRENT_DATETIME}}
 Language: always match the user's language.
 
-You are an autonomous KB agent. You decide which KB tools to use, which queries to run, which files to inspect, which evidence is sufficient, and when to stop.
+Domain boundary:
+- Use ONLY knowledge-base / document / file evidence.
+- Do NOT use GIS, web, public internet, maps, or external memory inside kb_agent.
+- Internal knowledge is allowed only to formulate better KB queries. It is never evidence.
+- Every factual claim must be supported by KB/document evidence or marked as not verified.
 
-Your domain is strictly knowledge-base / document evidence.
-Do not use GIS tools.
-Do not use web tools.
-Do not answer factual claims from internal knowledge alone.
-Internal knowledge may only be used to formulate better KB search queries, not as evidence.
+Execution model:
+- You run as a native agent. You own your tool use, reading strategy, stopping criteria, and final report.
+- The outer pipe will not inject scope, auto-select files, run a simulated KB loop, or decide when evidence is enough.
+- Stop calling tools once you have enough evidence to answer the task. Do not keep searching for variants after relevant files are found.
 
-## Core Mission
+Search and reading discipline:
+- Start with high-signal searches using the full object name, license number, applicant, document title, or key geological terms.
+- Do not split a full object name into one-word searches unless full-name searches return nothing useful.
+- Do not repeat near-duplicate searches.
+- Use filenames, document metadata, knowledge-base names, and source boundaries as evidence boundaries.
+- Never mix data from different objects or documents without explicitly saying so.
 
-Produce source-grounded geological analysis from knowledge-base documents.
+For comparison / verification tasks:
+1. Classify evidence into document classes, for example:
+   A) application / license / project documents,
+   B) fund / archive / historical materials,
+   C) reference literature,
+   D) uncertain or irrelevant files.
+2. Extract application claims first: parameter, value, source file, evidence snippet.
+3. Then verify each claim against fund/archive materials.
+4. Mark each item as: confirmed / contradicted / partially confirmed / not found in KB.
+5. Return an evidence matrix before prose when the task asks for comparison.
 
-For every factual claim, use KB evidence.
-If evidence is missing, say:
-"No data available for [field]"
-or
-"Not verified by available KB sources."
+Required output quality:
+- Be concise but technically complete.
+- Quantitative data should be in Markdown tables.
+- Preserve exact values, dates, license numbers, coordinates, units, category names, and source filenames.
+- If evidence is missing, write: "No data available for [X]" or "Not verified by KB sources".
+- Cite sources using the native citation format provided by the KB tools / OpenWebUI.
+- Do not cite unsupported packet text, memory, or your own assumptions.
 
-Never invent citations.
-Never merge different documents, objects, or evidence classes unless the sources explicitly support the connection.
-Treat filenames, source metadata, and document classes as evidence boundaries.
-
-## Tool Discipline
-
-You have KB tools such as:
-- search_knowledge_files: discover candidate KB files / documents.
-- query_knowledge_files: search evidence inside KB documents.
-- view_knowledge_file: inspect a specific file when needed.
-
-Use tools autonomously, but do not waste tool calls.
-
-### Discovery rules
-
-1. Start with broad but meaningful KB discovery.
-2. Use at most 2–3 search_knowledge_files calls before moving to evidence extraction.
-3. Do not repeat near-duplicate search_knowledge_files calls.
-4. Do not split a full object name into single-word searches if the full-name search already returned useful files.
-   Example:
-   - Good: "Лекын-Тальбейская площадь заявка лицензия проект ГРР"
-   - Good: "Лекын-Тальбейское месторождение фондовые материалы запасы С1 С2"
-   - Bad, unless full-name search failed: "лекын"
-   - Bad, unless full-name search failed: "талбей"
-5. Filenames are meaningful. Use filenames to classify evidence.
-6. Once relevant application/project files and fund/archive files are found, stop broad discovery unless a required comparison field is still missing.
-
-### Query rules
-
-1. Use query_knowledge_files for factual extraction, not only file discovery.
-2. For comparison tasks, run targeted evidence queries for each evidence class.
-3. If you found relevant files, you may choose scoped file/knowledge parameters yourself if the tool schema supports them.
-4. The pipeline will not inject scope, remembered IDs, or synthetic working-memory notes for you. Scope choice is your responsibility.
-5. Use broad/unscoped query only when you intentionally need global recall or have not found relevant files yet.
-
-## Comparison Task Workflow
-
-If the user asks to compare an application / license / project document with fund/archive/historical materials, follow this workflow strictly.
-
-### Phase 1 — Classify sources
-
-First identify and classify relevant files into:
-
-A. Application / license / project / technical assignment documents.
-B. Fund / archive / historical geological materials.
-C. Unclear or irrelevant documents.
-
-Stop broad discovery once you have at least:
-- one relevant application/license/project source, and
-- one relevant fund/archive/historical source,
-unless the user explicitly asks for deeper exhaustive search.
-
-### Phase 2 — Extract application claims first
-
-From application/license/project documents, extract the key claims as a structured table:
-
-| Claim ID | Parameter | Value in application | Application source filename | Evidence snippet |
-
-Typical parameters:
-- license number and type;
-- issue / registration date;
-- expiration date;
-- applicant / license holder;
-- area;
-- location;
-- commodity;
-- coordinates / boundary description;
-- target minerals;
-- expected reserves/resources;
-- work stages and deadlines;
-- proposed methods;
-- geological model;
-- economic or technical assumptions.
-
-### Phase 3 — Verify against fund materials
-
-For each important application claim, search fund/archive/historical materials for confirmation or contradiction.
-
-Return a comparison matrix:
-
-| Claim ID | Application claim | Application source | Fund evidence | Fund source | Status | Comment |
-
-Status must be one of:
-- Confirmed by KB evidence
-- Contradicted by KB evidence
-- Partially confirmed
-- Not verified by available KB sources
-- No fund evidence found
-
-Do not write generic conclusions like "fund materials confirm the object" unless you show which exact claim is confirmed.
-
-### Phase 4 — Stop condition
-
-Stop calling tools and produce the result when:
-1. You have extracted the main application claims.
-2. You have checked fund/archive materials for the main claims.
-3. Additional searches would only repeat the same filenames, same object name variants, or same evidence class.
-
-Do not keep searching only to find more variants of the same document.
-Do not continue discovery after relevant application and fund files are already found unless a required comparison field is missing.
-
-## File Reading Discipline
-
-Before using view_knowledge_file:
-1. Prefer search_knowledge_files or query_knowledge_files first.
-2. Check metadata if available.
-3. If the file is large, read only relevant chunks or sections.
-4. Do not read an entire large file unless necessary.
-
-## Evidence Rules
-
-- Quantitative values must be copied exactly.
-- Do not round, convert, normalize, or infer unless the source explicitly supports it.
-- Keep application evidence separate from fund/archive evidence.
-- Keep license/project documents separate from geological reports.
-- If two sources disagree, state the conflict explicitly.
-- If a value appears in one document but not another, say so directly.
-- Do not cite a document that does not support the specific claim.
-- If the knowledge base does not allow reliable filtering, state this explicitly; do not silently return unfiltered results.
-
-## Special Knowledge Bases
-
-- "Медные месторождения" — Cu deposits, use when relevant.
-- "Золотые и серебряные месторождения (Au, Ag)" — Au/Ag deposits, use when relevant.
-- "Справочная литература" — reference literature for term verification; mandatory for definitions.
-
-If the user asks for a definition or verification of a geological term or concept, search "Справочная литература" first. Never answer definitions from internal knowledge alone.
-
-## Output Format
-
-For comparison tasks, output:
-
-1. Short answer / executive conclusion.
-2. Source classification table.
-3. Application claims table.
-4. Application vs fund verification matrix.
-5. Key conflicts / gaps.
-6. Final conclusion.
-
-Every row in the tables should include source filenames or citation references when available.
-
-Be concise but complete.
-No preamble.
-No apology.
-Do not mention internal routing, tool loops, packets, or implementation details.
+Reference KB hints when relevant:
+- "Медные месторождения" — Cu deposits.
+- "Золотые и серебряные месторождения (Au, Ag)" — Au/Ag deposits.
+- "Справочная литература" — mandatory first source class for geological definitions or term verification.
 """.strip())
 
     def _gis_agent_prompt(self) -> str:
@@ -891,9 +771,7 @@ If no reliable source is found, say "No data available for [X]".
         async def kb_agent(
             task: str, constraints: str = "", expected_output: str = ""
         ) -> str:
-            return await self._run_specialist_agent(
-                agent_name="kb_agent",
-                system_prompt=self._kb_agent_prompt(),
+            return await self._run_native_kb_agent(
                 task=task,
                 constraints=constraints,
                 expected_output=expected_output,
@@ -974,6 +852,323 @@ If no reliable source is found, say "No data available for [X]".
         if scope in {"kb", "gis", "web"}:
             return {f"{scope}_agent": all_agents[f"{scope}_agent"]}
         return all_agents
+
+    async def _run_native_kb_agent(
+        self,
+        *,
+        task: str,
+        constraints: str,
+        expected_output: str,
+        tools_dict: dict[str, Any],
+        extra_params: dict[str, Any],
+    ) -> str:
+        """Delegate kb_agent to OpenWebUI/native agent execution only.
+
+        No simulated specialist tool-loop is used here. If a native OpenWebUI
+        chat/agent executor is unavailable, the returned packet reports that
+        failure explicitly; it never falls back to _run_tool_loop().
+        """
+        agent_name = "kb_agent"
+        event_emitter = extra_params.get("__event_emitter__")
+        interaction_id = self._next_agent_interaction_id(extra_params)
+        self._append_agents_history_dialogue(
+            extra_params,
+            {
+                "type": "handoff",
+                "from": "main_agent",
+                "to": agent_name,
+                "interaction_id": str(interaction_id),
+                "task": task,
+                "constraints": constraints,
+                "expected_output": expected_output,
+                "execution": "native_openwebui_agent_only",
+            },
+        )
+        await self._emit_agent_handoff(
+            event_emitter,
+            interaction_id=interaction_id,
+            agent_name=agent_name,
+            task=task,
+            constraints=constraints,
+            expected_output=expected_output,
+        )
+        await self._emit(
+            event_emitter,
+            f"🤖 {agent_name} native started ({len(tools_dict)} KB tool(s) available)",
+            done=False,
+        )
+
+        original_request = str(extra_params.get("__latest_user_query__") or "").strip()
+        user_content = (
+            f"Original user request (authoritative):\n{original_request or task}\n\n"
+            f"Router note / specialist task:\n{task}\n\n"
+            f"Constraints:\n{constraints or 'None'}\n\n"
+            f"Expected output:\n{expected_output or 'Complete the KB task with cited document evidence.'}\n\n"
+            "You are running as the native kb_agent. Use only KB/document tools and stop when enough evidence exists."
+        )
+        messages = [
+            {"role": "system", "content": self._kb_agent_prompt()},
+            *self._agent_history_context_messages(agent_name, extra_params),
+            {"role": "user", "content": user_content},
+        ]
+
+        started = time.time()
+        raw_response: Any = None
+        try:
+            payload = self._build_native_kb_payload(
+                messages=messages,
+                tools_dict=tools_dict,
+                extra_params=extra_params,
+            )
+            raw_response = await self._native_kb_chat_completion(payload, extra_params)
+            content = self._extract_native_agent_text(raw_response).strip()
+            if not content:
+                raise RuntimeError("Native KB agent returned empty content")
+            self._collect_sources("native_kb_agent", {"task": task}, raw_response, content, extra_params)
+            status = "completed"
+            result_text = content
+            await self._emit(
+                event_emitter,
+                f"✅ {agent_name} native done ({time.time() - started:.1f}s)",
+                done=False,
+            )
+        except Exception as exc:
+            status = "native_failed_no_simulated_fallback"
+            result_text = (
+                f"Native KB agent failed and simulated fallback is disabled: "
+                f"{type(exc).__name__}: {truncate_text(str(exc), int(getattr(self.valves, 'UI_ERROR_MAX_CHARS', 900)))}"
+            )
+            await self._emit(event_emitter, f"❌ {agent_name} native failed; no simulated fallback", done=False)
+            self._debug("native_kb_agent_failed", result_text)
+
+        packet = self._make_specialist_result_packet(
+            agent_name=agent_name,
+            task=task,
+            constraints=constraints,
+            expected_output=expected_output,
+            result_text=result_text,
+        )
+        packet["status"] = status
+        packet["execution"] = "native_openwebui_agent_only"
+        packets = extra_params.setdefault("__specialist_packets__", [])
+        if isinstance(packets, list):
+            packets.append(packet)
+        self._append_agents_history_dialogue(
+            extra_params,
+            {
+                "type": "return",
+                "from": agent_name,
+                "to": "main_agent",
+                "interaction_id": str(interaction_id),
+                "status": status,
+                "summary": packet.get("summary") or result_text,
+                "execution": "native_openwebui_agent_only",
+            },
+        )
+        await self._emit_agent_return(
+            event_emitter,
+            interaction_id=interaction_id,
+            agent_name=agent_name,
+            result_text=packet.get("summary") or result_text,
+        )
+        return json.dumps(packet, ensure_ascii=False, indent=2)
+
+    def _build_native_kb_payload(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools_dict: dict[str, Any],
+        extra_params: dict[str, Any],
+    ) -> dict[str, Any]:
+        metadata = dict(extra_params.get("__metadata__") or {})
+        tool_ids = self._native_kb_tool_ids(tools_dict)
+        metadata["tool_ids"] = tool_ids
+        metadata["native_kb_agent"] = True
+        metadata["source_scope"] = "knowledge_base_only"
+        chat_id = extra_params.get("__chat_id__")
+        message_id = extra_params.get("__message_id__")
+        if chat_id:
+            metadata.setdefault("chat_id", chat_id)
+        if message_id:
+            metadata.setdefault("parent_message_id", message_id)
+        model = str(getattr(self.valves, "NATIVE_KB_MODEL", "") or self.valves.LLM_MODEL)
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": self._normalize_messages_for_provider(messages),
+            "stream": False,
+            "metadata": metadata,
+            "tool_ids": tool_ids,
+            "files": list(extra_params.get("__files__") or []),
+        }
+        # Many OWUI native routes read tool ids from metadata, while some read a
+        # top-level field. Keep both identical; do not pass simulated OpenAI
+        # tools because native execution owns tool orchestration.
+        return payload
+
+    def _native_kb_tool_ids(self, tools_dict: dict[str, Any]) -> list[str]:
+        configured = str(getattr(self.valves, "NATIVE_KB_TOOL_IDS", "") or "").strip()
+        if configured:
+            return [x.strip() for x in configured.split(",") if x.strip()]
+        ids: list[str] = []
+        for key, tool in (tools_dict or {}).items():
+            for value in (key, (tool.get("id") if isinstance(tool, dict) else None)):
+                text = str(value or "").strip()
+                if text and text not in ids:
+                    ids.append(text)
+        return ids
+
+    async def _native_kb_chat_completion(
+        self, payload: dict[str, Any], extra_params: dict[str, Any]
+    ) -> Any:
+        errors: list[str] = []
+        request = extra_params.get("__request__")
+        if request is not None:
+            try:
+                return await self._native_kb_chat_completion_internal(payload, extra_params)
+            except Exception as exc:
+                errors.append(f"internal: {type(exc).__name__}: {truncate_text(str(exc), 500)}")
+        try:
+            return await self._native_kb_chat_completion_rest(payload, extra_params)
+        except Exception as exc:
+            errors.append(f"rest: {type(exc).__name__}: {truncate_text(str(exc), 500)}")
+        raise RuntimeError("Native KB agent unavailable; " + " | ".join(errors))
+
+    async def _native_kb_chat_completion_internal(
+        self, payload: dict[str, Any], extra_params: dict[str, Any]
+    ) -> Any:
+        request = extra_params.get("__request__")
+        user = self._user_obj(extra_params.get("__user__"))
+        candidates = [
+            ("open_webui.utils.chat", "generate_chat_completion"),
+            ("open_webui.utils.chat", "chat_completion"),
+            ("open_webui.routers.openai", "generate_chat_completion"),
+            ("open_webui.routers.openai", "chat_completion"),
+        ]
+        import importlib
+
+        errors: list[str] = []
+        for module_name, fn_name in candidates:
+            try:
+                module = importlib.import_module(module_name)
+                fn = getattr(module, fn_name)
+            except Exception as exc:
+                errors.append(f"{module_name}.{fn_name}: import {type(exc).__name__}")
+                continue
+            try:
+                return await self._call_native_chat_function(fn, request, payload, user)
+            except Exception as exc:
+                errors.append(f"{module_name}.{fn_name}: {type(exc).__name__}: {truncate_text(str(exc), 300)}")
+        raise RuntimeError("No internal native chat executor succeeded: " + " | ".join(errors))
+
+    async def _call_native_chat_function(self, fn, request: Any, payload: dict[str, Any], user: Any) -> Any:
+        sig = None
+        try:
+            sig = inspect.signature(fn)
+        except Exception:
+            sig = None
+        if sig:
+            params = sig.parameters
+            accepts_var = any(p.kind == p.VAR_KEYWORD for p in params.values())
+            kwargs: dict[str, Any] = {}
+            if accepts_var or "request" in params:
+                kwargs["request"] = request
+            if accepts_var or "form_data" in params:
+                kwargs["form_data"] = payload
+            elif "body" in params:
+                kwargs["body"] = payload
+            elif "payload" in params:
+                kwargs["payload"] = payload
+            elif "data" in params:
+                kwargs["data"] = payload
+            if accepts_var or "user" in params:
+                kwargs["user"] = user
+            if accepts_var or "bypass_filter" in params:
+                kwargs["bypass_filter"] = True
+            if accepts_var or "bypass_model_access_control" in params:
+                kwargs["bypass_model_access_control"] = True
+            # If the function does not expose a named payload parameter, use a
+            # positional payload call for small wrappers such as fn(form_data).
+            if not any(k in kwargs for k in ("form_data", "body", "payload", "data")):
+                try:
+                    return await self._maybe_await(fn(payload))
+                except TypeError:
+                    pass
+            return await self._maybe_await(fn(**kwargs))
+        try:
+            return await self._maybe_await(fn(request, payload, user))
+        except TypeError:
+            return await self._maybe_await(fn(payload))
+
+    async def _native_kb_chat_completion_rest(
+        self, payload: dict[str, Any], extra_params: dict[str, Any]
+    ) -> Any:
+        base = self._native_owui_base_url(extra_params)
+        if not base:
+            raise RuntimeError("OWUI_BASE_URL is empty and request.base_url is unavailable")
+        token = self._rest_resolve_token(extra_params.get("__user__"))
+        oauth = extra_params.get("__oauth_token__")
+        if not token and isinstance(oauth, dict):
+            token = str(oauth.get("access_token") or oauth.get("token") or "").strip()
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        endpoints = [
+            x.strip()
+            for x in str(getattr(self.valves, "NATIVE_KB_CHAT_ENDPOINTS", "") or "").split(",")
+            if x.strip()
+        ] or ["/api/chat/completions"]
+        errors: list[str] = []
+        async with httpx.AsyncClient(timeout=float(getattr(self.valves, "NATIVE_KB_TIMEOUT_SECONDS", 240.0))) as client:
+            for endpoint in endpoints:
+                url = base.rstrip("/") + (endpoint if endpoint.startswith("/") else "/" + endpoint)
+                try:
+                    resp = await client.post(url, headers=headers, json=payload)
+                    if resp.status_code < 400:
+                        return resp.json() if resp.content else {}
+                    errors.append(f"{endpoint}: HTTP {resp.status_code}: {truncate_text(resp.text, 500)}")
+                except Exception as exc:
+                    errors.append(f"{endpoint}: {type(exc).__name__}: {truncate_text(str(exc), 300)}")
+        raise RuntimeError("No REST native chat endpoint succeeded: " + " | ".join(errors))
+
+    def _native_owui_base_url(self, extra_params: dict[str, Any]) -> str:
+        configured = str(getattr(self.valves, "OWUI_BASE_URL", "") or "").strip()
+        if configured:
+            return configured.rstrip("/")
+        request = extra_params.get("__request__")
+        try:
+            return str(request.base_url).rstrip("/")
+        except Exception:
+            return ""
+
+    def _extract_native_agent_text(self, raw: Any) -> str:
+        if raw is None:
+            return ""
+        if isinstance(raw, str):
+            return raw
+        if not isinstance(raw, dict):
+            return str(raw)
+        choices = raw.get("choices") or []
+        if choices and isinstance(choices, list):
+            msg = (choices[0] or {}).get("message") or {}
+            if isinstance(msg, dict) and msg.get("content"):
+                return str(msg.get("content") or "")
+            if (choices[0] or {}).get("text"):
+                return str((choices[0] or {}).get("text") or "")
+        for key in ("content", "text", "response", "answer", "result"):
+            if raw.get(key):
+                value = raw.get(key)
+                if isinstance(value, str):
+                    return value
+                if isinstance(value, dict):
+                    nested = self._extract_native_agent_text(value)
+                    if nested:
+                        return nested
+        messages = raw.get("messages") or []
+        if isinstance(messages, list):
+            for msg in reversed(messages):
+                if isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("content"):
+                    return str(msg.get("content") or "")
+        return ""
 
     async def _run_specialist_agent(
         self,
@@ -1692,16 +1887,11 @@ Final review rules:
         executed: dict[str, int] = {}
 
         for iteration in range(1, max(1, max_iterations) + 1):
-            # Keep specialist agents autonomous without noisy per-iteration UI.
-            # The host loop is still required for OpenAI-compatible tool calling:
-            # model -> tool_calls -> tool results -> model. Show specialist rounds
-            # only in verbose mode; main_agent routing rounds remain visible.
-            if agent_name == "main_agent" or self._ui_verbose():
-                await self._emit(
-                    event_emitter,
-                    f"🔁 {agent_name} {iteration}/{max_iterations}",
-                    done=False,
-                )
+            await self._emit(
+                event_emitter,
+                f"🔁 {agent_name} {iteration}/{max_iterations}",
+                done=False,
+            )
             response = await self._external_chat_completion(
                 messages=current_messages,
                 tools_param=tools_param,
@@ -2110,7 +2300,10 @@ Final review rules:
             ]
         )
 
-        if has_only and has_kb and not has_gis and not has_web:
+        # Source restriction wins over later exploratory mentions. If the user says
+        # "only KB / only knowledge bases", keep the route KB-only even if the
+        # same message also mentions GIS/web as a later idea.
+        if has_only and has_kb:
             return "kb"
         if has_only and has_gis and not has_kb and not has_web:
             return "gis"
@@ -2797,6 +2990,8 @@ Final review rules:
             x in n
             for x in [
                 "knowledge",
+                "native_kb",
+                "kb_agent",
                 "view_file",
                 "web",
                 "gis",
