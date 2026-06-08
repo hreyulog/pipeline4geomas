@@ -12,7 +12,7 @@ from typing import Any, Optional, ClassVar
 import httpx
 from pydantic import BaseModel, Field
 
-VERSION = "0.9.3-openwebui-model-specialists-system-merge-fix"
+VERSION = "0.9.4-mainagentyulong-openwebui-router"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -33,7 +33,7 @@ class Pipe:
         # previous pipe so the router can still use an OpenAI-compatible endpoint.
         LLM_BASE_URL: str = Field(default="http://127.0.0.1:11436/v1")
         LLM_API_KEY: str = Field(default="EMPTY")
-        LLM_MODEL: str = Field(default="Qwen/Qwen3.5-35B-A3B-GPTQ-Int4")
+        LLM_MODEL: str = Field(default="mainagentyulong")
         LLM_TEMPERATURE: float = Field(default=0.15)
 
         # The three specialist model configuration items.
@@ -76,6 +76,10 @@ class Pipe:
             "UI_ERROR_MAX_CHARS": 900,
             "FINAL_SYNTHESIS_USE_STREAM": False,
             "SHOW_INTERNAL_ERROR_DETAILS": True,
+            "MAIN_AGENT_USE_OPENWEBUI": True,
+            "MAIN_AGENT_FALLBACK_TO_EXTERNAL_LLM": False,
+            "OPENWEBUI_BYPASS_FILTER": False,
+            "OPENWEBUI_BYPASS_MODEL_ACCESS_CONTROL": False,
         }
 
         def __getattr__(self, name: str) -> Any:
@@ -126,9 +130,10 @@ class Pipe:
         await self._emit(
             __event_emitter__, f"🧭 Multi-agent pipe started v{VERSION}", done=False
         )
+        main_mode = "OpenWebUI model" if bool(getattr(self.valves, "MAIN_AGENT_USE_OPENWEBUI", True)) else "OpenAI-compatible endpoint"
         await self._emit(
             __event_emitter__,
-            f"🤖 Router LLM: {self.valves.LLM_BASE_URL.rstrip('/')} | model: {self.valves.LLM_MODEL}",
+            f"🤖 Main agent: {main_mode} | model: {self.valves.LLM_MODEL} | fallback base: {self.valves.LLM_BASE_URL.rstrip('/')}",
             done=False,
         )
         await self._emit(
@@ -241,11 +246,11 @@ class Pipe:
             if emitted:
                 final_answer_for_history = "".join(chunks)
             else:
-                answer = await self._final_without_tools(final_messages, synthesis=True)
+                answer = await self._final_without_tools(final_messages, synthesis=True, extra_params=extra_params)
                 final_answer_for_history = answer or final_fallback
                 yield final_answer_for_history
         else:
-            answer = await self._final_without_tools(final_messages, synthesis=True)
+            answer = await self._final_without_tools(final_messages, synthesis=True, extra_params=extra_params)
             final_answer_for_history = answer or final_fallback
             yield final_answer_for_history
 
@@ -749,6 +754,7 @@ Core routing rules:
                 tools_param=tools_param,
                 use_tools=bool(tools_param),
                 max_tokens=int(getattr(self.valves, "LLM_MAX_TOKENS", 4096)),
+                extra_params=extra_params,
             )
             msg = self._first_message_from_completion(response)
             content = msg.get("content") or ""
@@ -1343,9 +1349,9 @@ Core routing rules:
             if accepts_var or "user" in params:
                 kwargs["user"] = user
             if accepts_var or "bypass_filter" in params:
-                kwargs["bypass_filter"] = True
+                kwargs["bypass_filter"] = bool(getattr(self.valves, "OPENWEBUI_BYPASS_FILTER", False))
             if accepts_var or "bypass_model_access_control" in params:
-                kwargs["bypass_model_access_control"] = True
+                kwargs["bypass_model_access_control"] = bool(getattr(self.valves, "OPENWEBUI_BYPASS_MODEL_ACCESS_CONTROL", False))
             if not any(k in kwargs for k in ("form_data", "body", "payload", "data")):
                 try:
                     return await self._maybe_await(fn(payload))
@@ -1803,6 +1809,137 @@ Final review rules:
         tools_param: list[dict[str, Any]],
         use_tools: bool,
         max_tokens: int,
+        extra_params: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Router/final LLM call.
+
+        v0.9.4 default: route the main agent through an OpenWebUI Model id
+        (LLM_MODEL=mainagentyulong). This lets the master agent be configured in
+        Workspace -> Models while this Pipe still controls orchestration.
+
+        Set MAIN_AGENT_USE_OPENWEBUI=False and MAIN_AGENT_FALLBACK_TO_EXTERNAL_LLM=True
+        if you want to use the old direct OpenAI-compatible endpoint instead.
+        """
+        extra_params = extra_params or {}
+        errors: list[str] = []
+
+        if bool(getattr(self.valves, "MAIN_AGENT_USE_OPENWEBUI", True)):
+            try:
+                return await self._openwebui_main_agent_chat_completion(
+                    messages=messages,
+                    tools_param=tools_param,
+                    use_tools=use_tools,
+                    max_tokens=max_tokens,
+                    extra_params=extra_params,
+                )
+            except Exception as exc:
+                errors.append(
+                    "openwebui main agent: "
+                    + f"{type(exc).__name__}: {truncate_text(str(exc), 900)}"
+                )
+                if not bool(
+                    getattr(self.valves, "MAIN_AGENT_FALLBACK_TO_EXTERNAL_LLM", False)
+                ):
+                    raise RuntimeError("Main agent OpenWebUI call failed; " + " | ".join(errors))
+
+        try:
+            return await self._external_openai_chat_completion(
+                messages=messages,
+                tools_param=tools_param,
+                use_tools=use_tools,
+                max_tokens=max_tokens,
+            )
+        except Exception as exc:
+            errors.append(
+                "external openai-compatible: "
+                + f"{type(exc).__name__}: {truncate_text(str(exc), 900)}"
+            )
+            raise RuntimeError("Main agent LLM call failed; " + " | ".join(errors))
+
+    async def _openwebui_main_agent_chat_completion(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools_param: list[dict[str, Any]],
+        use_tools: bool,
+        max_tokens: int,
+        extra_params: dict[str, Any],
+    ) -> dict[str, Any]:
+        metadata = dict(extra_params.get("__metadata__") or {})
+        chat_id = extra_params.get("__chat_id__") or metadata.get("chat_id")
+        message_id = extra_params.get("__message_id__") or metadata.get("message_id")
+        session_key = extra_params.get("__session_key__")
+
+        metadata.update(
+            {
+                "main_agent_model": self.valves.LLM_MODEL,
+                "execution": "openwebui_main_agent_router",
+                "pipe_version": VERSION,
+            }
+        )
+        if chat_id:
+            metadata.setdefault("chat_id", chat_id)
+        if message_id:
+            metadata.setdefault("message_id", message_id)
+            metadata.setdefault("parent_message_id", message_id)
+        if session_key:
+            metadata.setdefault("session_id", str(session_key))
+
+        payload: dict[str, Any] = {
+            "model": self.valves.LLM_MODEL,
+            "messages": self._normalize_messages_for_provider(messages),
+            "stream": False,
+            "metadata": metadata,
+            "files": list(extra_params.get("__files__") or []),
+            "temperature": float(self.valves.LLM_TEMPERATURE),
+            "max_tokens": int(max_tokens),
+        }
+        if chat_id:
+            payload["chat_id"] = chat_id
+        if message_id:
+            payload["message_id"] = message_id
+            payload["parent_message_id"] = message_id
+        if session_key:
+            payload["session_id"] = str(session_key)
+        if use_tools and tools_param:
+            payload["tools"] = tools_param
+            payload["tool_choice"] = "auto"
+
+        # Best effort: attach the Workspace Model record if OpenWebUI can return it.
+        # This helps model-level params / metadata / tool configuration behave closer
+        # to a normal OpenWebUI chat with model id `mainagentyulong`.
+        try:
+            model_config = await self._get_openwebui_model_config(
+                str(self.valves.LLM_MODEL), extra_params
+            )
+            if isinstance(model_config, dict) and model_config:
+                payload["model_item"] = model_config
+                if model_config.get("params"):
+                    payload.setdefault("params", model_config.get("params"))
+                if model_config.get("meta"):
+                    payload.setdefault("model_meta", model_config.get("meta"))
+        except Exception as exc:
+            self._debug(
+                "main_agent_model_config_lookup_failed",
+                f"{type(exc).__name__}: {truncate_text(str(exc), 300)}",
+            )
+
+        raw = await self._openwebui_model_chat_completion(payload, extra_params)
+        if not isinstance(raw, dict):
+            # The rest of the pipe expects an OpenAI-like dict. Wrap plain text.
+            return {
+                "choices": [
+                    {"message": {"role": "assistant", "content": str(raw or "")}}
+                ]
+            }
+        return raw
+
+    async def _external_openai_chat_completion(
+        self,
+        messages: list[dict[str, Any]],
+        tools_param: list[dict[str, Any]],
+        use_tools: bool,
+        max_tokens: int,
     ) -> dict[str, Any]:
         url = self.valves.LLM_BASE_URL.rstrip("/") + "/chat/completions"
         headers = {"Content-Type": "application/json"}
@@ -1828,22 +1965,31 @@ Final review rules:
             return resp.json()
 
     async def _final_without_tools(
-        self, messages: list[dict[str, Any]], synthesis: bool = False
+        self,
+        messages: list[dict[str, Any]],
+        synthesis: bool = False,
+        extra_params: Optional[dict[str, Any]] = None,
     ) -> str:
         response = await self._external_chat_completion(
             messages=messages,
             tools_param=[],
             use_tools=False,
             max_tokens=int(getattr(self.valves, "FINAL_MAX_TOKENS", 4096)),
+            extra_params=extra_params,
         )
         msg = self._first_message_from_completion(response)
         return str(msg.get("content") or "").strip()
 
     async def _final_without_tools_stream(
-        self, messages: list[dict[str, Any]], synthesis: bool = False
+        self,
+        messages: list[dict[str, Any]],
+        synthesis: bool = False,
+        extra_params: Optional[dict[str, Any]] = None,
     ):
         # Keep a non-streaming implementation for reliability; the caller can still yield the final text.
-        yield await self._final_without_tools(messages, synthesis=synthesis)
+        yield await self._final_without_tools(
+            messages, synthesis=synthesis, extra_params=extra_params
+        )
 
     # ------------------------------------------------------------------
     # Helpers
