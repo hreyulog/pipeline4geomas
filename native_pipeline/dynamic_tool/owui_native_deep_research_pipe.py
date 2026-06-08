@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Pipe
-version: 0.4.4-kb-discovery-gate
+version: 0.4.5-llm-intent-router
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Standalone Pipe.
@@ -10,10 +10,11 @@ Design:
 - KB search is ONLY OpenWebUI native knowledge tools: query_knowledge_files / search_knowledge_files / view_knowledge_file / view_file.
 - No rest_kb_search.
 - No skilled_document_search wrapper.
-- Adds REST web helper and 16 explicit GIS REST helper tools.
+- Lazily injects REST web helper and 16 explicit GIS REST helper tools only when query intent needs them.
 - Fixes GIS-only follow-ups by restricting the available tool set when the user explicitly asks for GIS only.
 - Fixes citation events for direct string final answers.
 - Fixes gis_search_layers fallback by adding _filter_gis_layers_locally.
+- Adds LLM-first intent routing for lazy fallback REST web/GIS helper injection, with keyword fallback.
 """
 
 from __future__ import annotations
@@ -48,7 +49,7 @@ class Pipe:
         LLM_API_KEY: str = Field(default="EMPTY")
         LLM_MODEL: str = Field(default="Qwen/Qwen3.5-35B-A3B-GPTQ-Int4")
         LLM_TEMPERATURE: float = Field(default=0.15)
-        MAX_ITERATIONS: int = Field(default=6)
+        MAX_ITERATIONS: int = Field(default=5)
         STREAM_FINAL_ANSWER: bool = Field(default=True)
         IGNORE_ATTACHED_CHAT_FILES: bool = Field(default=True)
         AVAILABLE_TOOL_IDS: str = Field(
@@ -64,18 +65,15 @@ class Pipe:
 
         _INTERNAL_DEFAULTS: ClassVar[dict[str, Any]] = {
             "LLM_TIMEOUT_SECONDS": 180.0,
-            "LLM_MAX_TOKENS": 4096,
-            "FINAL_MAX_TOKENS": 4096,
+            "LLM_MAX_TOKENS": 2048,
+            "FINAL_MAX_TOKENS": 2048,
             "SYSTEM_PROMPT": (
                 "You are OWUI Native Deep Research, a tool-using research assistant inside Open WebUI.\n\n"
                 "Use native tool calls only. Never print <tool_call> blocks in the final answer.\n"
                 "Before calling tools, decide the minimal tool family needed for the latest user request; do not use tools when the answer does not need external evidence.\n"
-                "For knowledge-base/document questions, use OpenWebUI native knowledge tools directly and follow this order strictly: "
-                "(1) discover the relevant knowledge base/database with list_knowledge_bases or search_knowledge_bases when those tools exist; "
-                "(2) use search_knowledge_files scoped to the selected knowledge_id(s) to find candidate files; "
-                "(3) use query_knowledge_files scoped to the selected knowledge_id/file_id/document_id for evidence. "
-                "Do not run global/unscoped search_knowledge_files or query_knowledge_files before database discovery. "
-                "Use small counts such as 3-5, avoid repeating near-identical KB queries, and stop searching once both sides of a comparison have evidence. "
+                "For knowledge-base/document questions, use OpenWebUI native knowledge tools directly: "
+                "query_knowledge_files for semantic evidence chunks and search_knowledge_files for filename discovery. "
+                "Prefer 3-6 high-quality KB chunks over broad count=10-15 searches. Start with filename discovery when the user mentions a document/project name, then query focused evidence. Do not repeat broad KB queries after useful evidence has been found. "
                 "Do not use REST KB endpoints; no rest_kb_search exists. Do not stop after the first matching document if the user asks for a detailed comparison or research report; issue focused follow-up native KB queries yourself when coverage is weak.\n"
                 "For web/public/current facts, use web tools or rest_web_search if web tools are not otherwise visible.\n"
                 "For GIS/ArcGIS tasks, use gis_* tools. If search by name fails, list projects and choose the closest project id/name from returned projects, then inspect summaries/layers/features. Do not stop at project metadata when the user asks for geospatial interpretation.\n"
@@ -84,19 +82,21 @@ class Pipe:
                 "If citation numbers are provided, cite factual claims inline with [1], [2], using only provided numbers. Do not write a Sources/References section. Answer in the user's language."
             ),
             "MAX_SAME_TOOL_SIGNATURE_CALLS": 2,
-            "KB_BASE_DISCOVERY_FIRST": True,
-            "KB_FIRST_DISCOVERY": True,
-            "KB_UNSCOPED_QUERY_MAX_COUNT": 5,
-            "KB_QUERY_MAX_COUNT": 5,
-            "KB_SEARCH_FILES_MAX_COUNT": 5,
-            "KB_MAX_DISCOVERY_GATES": 2,
-            "KB_MAX_SEMANTIC_QUERIES_PER_SCOPE": 4,
-            "KB_MAX_TOTAL_SEMANTIC_QUERIES": 8,
-            "KB_FORCE_FINAL_AFTER_SCOPED_QUERY_COUNT": 4,
             "FORCE_FINAL_AFTER_INFORMATIVE_ROUND": False,
-            "TOOL_RESULT_MAX_CHARS": 4096,
+            "FORCE_FINAL_AFTER_KB_ROUND": True,
+            "KB_QUERY_MAX_COUNT": 6,
+            "KB_SEARCH_MAX_COUNT": 6,
+            "MAX_KB_QUERY_CALLS": 2,
+            "MAX_KB_SEARCH_CALLS": 2,
+            "FILTER_NOISE_NATIVE_TOOLS": True,
+            "TOOL_RESULT_MAX_CHARS": 30000,
             "MIN_INFORMATIVE_TOOL_CHARS": 80,
             "INJECT_REST_AGENT_TOOLS": True,
+            "LAZY_INJECT_REST_HELPERS": True,
+            "USE_LLM_INTENT_ROUTER": True,
+            "LLM_INTENT_ROUTER_MAX_TOKENS": 160,
+            "LLM_INTENT_ROUTER_TIMEOUT_SECONDS": 30.0,
+            "LLM_INTENT_ROUTER_MIN_CONFIDENCE": 0.70,
             "REST_PREFLIGHT_WEB_ENDPOINT": "/api/v1/retrieval/process/web/search",
             "ENABLE_MCP_TOOL_DISCOVERY": False,
             "MCP_SERVER_URLS": "http://gis-mcp-server:8000,http://172.17.0.1:10002,http://127.0.0.1:10002",
@@ -130,7 +130,7 @@ class Pipe:
         self._debug(
             "initialized",
             {
-                "version": "0.4.4",
+                "version": "0.4.5",
                 "LLM_BASE_URL": self.valves.LLM_BASE_URL,
                 "LLM_MODEL": self.valves.LLM_MODEL,
             },
@@ -194,11 +194,10 @@ class Pipe:
                 )
             ),
             "__tool_sources__": [],
-            "__kb_discovery_seen__": False,
-            "__kb_query_gate_count__": 0,
         }
 
         tools_dict = await self._load_tools(
+            query=query,
             request=__request__,
             user=__user__,
             model=__model__,
@@ -303,6 +302,7 @@ class Pipe:
     async def _load_tools(
         self,
         *,
+        query: str = "",
         request: Any,
         user: Optional[dict[str, Any]],
         model: Optional[dict[str, Any]],
@@ -367,33 +367,67 @@ class Pipe:
             mcp_tools = await self._load_mcp_tools(event_emitter=event_emitter)
             tools.update(mcp_tools)
 
-        if getattr(self.valves, "INJECT_REST_AGENT_TOOLS", True):
-            rest_tools = self._make_rest_agent_tools()
-            for name, tool in rest_tools.items():
-                if name not in tools:
-                    tools[name] = tool
+        tools = self._filter_noise_native_tools_for_query(
+            tools, query, event_emitter=event_emitter
+        )
+
+        helper_intent = await self._infer_helper_tool_intent(
+            query, event_emitter=event_emitter
+        )
+        lazy_helpers = bool(getattr(self.valves, "LAZY_INJECT_REST_HELPERS", True))
+        inject_web_helper = (not lazy_helpers) or ("web" in helper_intent)
+        inject_gis_helpers = (not lazy_helpers) or ("gis" in helper_intent)
+        if lazy_helpers:
             await self._emit(
                 event_emitter,
-                "🧩 Injected native helper tools: rest_web_search + 16 gis_* tools",
+                "🧭 Helper tool intent: "
+                + (", ".join(sorted(helper_intent)) if helper_intent else "none"),
                 done=False,
             )
 
-        if getattr(self.valves, "INJECT_FALLBACK_WEB_TOOL", True) and not any(
-            n in tools
-            for n in [
-                "search_web",
-                "web_search",
-                "fallback_web_search",
-                "rest_web_search",
-            ]
+        if getattr(self.valves, "INJECT_REST_AGENT_TOOLS", True):
+            rest_tools = self._make_rest_agent_tools()
+            selected_rest_tools: dict[str, Any] = {}
+            if inject_web_helper and "rest_web_search" in rest_tools:
+                selected_rest_tools["rest_web_search"] = rest_tools["rest_web_search"]
+            if inject_gis_helpers:
+                selected_rest_tools.update(
+                    {k: v for k, v in rest_tools.items() if k.startswith("gis_")}
+                )
+            for name, tool in selected_rest_tools.items():
+                if name not in tools:
+                    tools[name] = tool
+            if selected_rest_tools:
+                await self._emit(
+                    event_emitter,
+                    "🧩 Injected helper tools: "
+                    + ", ".join(sorted(selected_rest_tools.keys())[:8])
+                    + ("…" if len(selected_rest_tools) > 8 else ""),
+                    done=False,
+                )
+
+        if (
+            inject_web_helper
+            and getattr(self.valves, "INJECT_FALLBACK_WEB_TOOL", True)
+            and not any(
+                n in tools
+                for n in [
+                    "search_web",
+                    "web_search",
+                    "fallback_web_search",
+                    "rest_web_search",
+                ]
+            )
         ):
             tools["fallback_web_search"] = self._make_fallback_web_tool()
             await self._emit(
                 event_emitter, "🌐 Injected fallback_web_search", done=False
             )
 
-        if getattr(self.valves, "INJECT_FALLBACK_GIS_REST_TOOLS", True) and not any(
-            self._is_gis_tool_name(n) for n in tools
+        if (
+            inject_gis_helpers
+            and getattr(self.valves, "INJECT_FALLBACK_GIS_REST_TOOLS", True)
+            and not any(self._is_gis_tool_name(n) for n in tools)
         ):
             tools.update(self._make_fallback_gis_rest_tools())
             await self._emit(
@@ -838,7 +872,9 @@ class Pipe:
         current_messages = self._build_agent_messages(messages)
         tools_param = self._build_openai_tools_param(tools_dict)
         executed: dict[str, int] = {}
+        policy_counts: dict[str, int] = {}
         useful_content_tool_seen = False
+        kb_content_tool_seen = False
 
         for iteration in range(1, max(1, int(self.valves.MAX_ITERATIONS)) + 1):
             await self._emit(
@@ -879,6 +915,12 @@ class Pipe:
             for tc in tool_calls:
                 name = self._tool_call_name(tc)
                 args = self._tool_call_args(tc)
+                tc = await self._apply_tool_call_policy(
+                    tc, name, args, policy_counts, event_emitter
+                )
+                if tc is None:
+                    continue
+                args = self._tool_call_args(tc)
                 sig = (
                     name
                     + ":"
@@ -908,12 +950,12 @@ class Pipe:
                     tc, tools_dict, extra_params, event_emitter
                 )
                 text = result.get("content", "")
-                if (
-                    not result.get("guarded")
-                    and self._is_content_evidence_tool(result.get("tool_name", ""))
-                    and len(str(text)) >= getattr(self.valves, "MIN_INFORMATIVE_TOOL_CHARS", 80)
-                ):
+                if self._is_content_evidence_tool(result.get("tool_name", "")) and len(
+                    str(text)
+                ) >= getattr(self.valves, "MIN_INFORMATIVE_TOOL_CHARS", 80):
                     useful_content_tool_seen = True
+                    if self._is_kb_tool_name(result.get("tool_name", "")):
+                        kb_content_tool_seen = True
                 current_messages.append(
                     {
                         "role": "tool",
@@ -921,15 +963,16 @@ class Pipe:
                         "content": self._compact_tool_result(text),
                     }
                 )
-            if extra_params.get("__force_final_after_tools__"):
+            if kb_content_tool_seen and getattr(
+                self.valves, "FORCE_FINAL_AFTER_KB_ROUND", True
+            ):
                 current_messages.append(
                     {
                         "role": "user",
-                        "content": str(extra_params.pop("__force_final_after_tools__")),
+                        "content": "You have collected useful knowledge-base evidence. Stop searching now and provide the final answer with inline citations if citation numbers are provided. Mention any remaining uncertainty instead of issuing more broad KB queries.",
                     }
                 )
                 return {"kind": "final_request", "messages": current_messages}
-
             if useful_content_tool_seen and getattr(
                 self.valves, "FORCE_FINAL_AFTER_INFORMATIVE_ROUND", False
             ):
@@ -948,290 +991,6 @@ class Pipe:
         )
         return {"kind": "final_request", "messages": current_messages}
 
-    def _is_kb_query_tool_name(self, name: str) -> bool:
-        return "query_knowledge_files" in str(name or "").lower()
-
-    def _is_kb_file_search_tool_name(self, name: str) -> bool:
-        return "search_knowledge_files" in str(name or "").lower()
-
-    def _is_kb_base_discovery_tool_name(self, name: str) -> bool:
-        n = str(name or "").lower()
-        if any(x in n for x in ["query_knowledge_files", "search_knowledge_files", "view_file", "view_knowledge"]):
-            return False
-        return any(
-            x in n
-            for x in [
-                "search_knowledge_bases",
-                "list_knowledge_bases",
-                "list_knowledge",
-                "search_knowledge",
-            ]
-        )
-
-    def _is_kb_discovery_tool_name(self, name: str) -> bool:
-        n = str(name or "").lower()
-        if self._is_kb_query_tool_name(n):
-            return False
-        return any(
-            x in n
-            for x in [
-                "search_knowledge_bases",
-                "list_knowledge_bases",
-                "list_knowledge",
-                "search_knowledge",
-                "search_knowledge_files",
-            ]
-        )
-
-    def _available_kb_discovery_tool_names(self, tools_dict: dict[str, Any]) -> list[str]:
-        names: list[str] = []
-        for key, tool in (tools_dict or {}).items():
-            candidates = [str(key)]
-            spec = tool.get("spec") if isinstance(tool, dict) else None
-            if isinstance(spec, dict) and spec.get("name"):
-                candidates.insert(0, str(spec.get("name")))
-            for name in candidates:
-                if self._is_kb_discovery_tool_name(name) and name not in names:
-                    names.append(name)
-        preferred = [
-            "list_knowledge_bases",
-            "search_knowledge_bases",
-            "search_knowledge_files",
-        ]
-        names.sort(
-            key=lambda x: preferred.index(x)
-            if x in preferred
-            else len(preferred)
-        )
-        return names
-
-    def _available_kb_base_discovery_tool_names(self, tools_dict: dict[str, Any]) -> list[str]:
-        names: list[str] = []
-        for key, tool in (tools_dict or {}).items():
-            candidates = [str(key)]
-            spec = tool.get("spec") if isinstance(tool, dict) else None
-            if isinstance(spec, dict) and spec.get("name"):
-                candidates.insert(0, str(spec.get("name")))
-            for name in candidates:
-                if self._is_kb_base_discovery_tool_name(name) and name not in names:
-                    names.append(name)
-        preferred = ["list_knowledge_bases", "search_knowledge_bases"]
-        names.sort(key=lambda x: preferred.index(x) if x in preferred else len(preferred))
-        return names
-
-    def _kb_scope_arg_keys(self) -> tuple[str, ...]:
-        return (
-            "knowledge_id",
-            "knowledge_ids",
-            "knowledge_base_id",
-            "knowledge_base_ids",
-            "collection_id",
-            "collection_ids",
-            "collection_name",
-            "collection_names",
-            "database_id",
-            "database_ids",
-            "db_id",
-            "db_ids",
-            "kb_id",
-            "kb_ids",
-            "file_id",
-            "file_ids",
-            "document_id",
-            "document_ids",
-        )
-
-    def _has_kb_scope_args(self, args: dict[str, Any]) -> bool:
-        for key in self._kb_scope_arg_keys():
-            value = (args or {}).get(key)
-            if value is None or value == "" or value == [] or value == {}:
-                continue
-            return True
-        return False
-
-    def _limit_kb_count(self, args: dict[str, Any], max_count: int) -> dict[str, Any]:
-        if not isinstance(args, dict):
-            return {}
-        out = dict(args)
-        for key in ("count", "limit", "top_k", "k"):
-            if key not in out:
-                continue
-            try:
-                value = int(out.get(key))
-            except Exception:
-                continue
-            if value > max_count:
-                out[key] = max_count
-        return out
-
-    def _limit_unscoped_kb_query_count(self, args: dict[str, Any]) -> dict[str, Any]:
-        return self._limit_kb_count(
-            args, int(getattr(self.valves, "KB_UNSCOPED_QUERY_MAX_COUNT", 5))
-        )
-
-    def _limit_kb_query_count(self, args: dict[str, Any]) -> dict[str, Any]:
-        return self._limit_kb_count(
-            args, int(getattr(self.valves, "KB_QUERY_MAX_COUNT", 5))
-        )
-
-    def _limit_kb_file_search_count(self, args: dict[str, Any]) -> dict[str, Any]:
-        return self._limit_kb_count(
-            args, int(getattr(self.valves, "KB_SEARCH_FILES_MAX_COUNT", 5))
-        )
-
-    def _tool_schema_supports_kb_scope(
-        self, tool_name: str, tools_dict: dict[str, Any], extra_params: dict[str, Any]
-    ) -> bool:
-        aliases = extra_params.get("__tool_aliases__") or {}
-        key = aliases.get(tool_name, tool_name) if isinstance(aliases, dict) else tool_name
-        tool = (tools_dict or {}).get(key)
-        spec = tool.get("spec") if isinstance(tool, dict) else None
-        props = ((spec or {}).get("parameters") or {}).get("properties") or {}
-        if not isinstance(props, dict):
-            return False
-        return any(k in props for k in self._kb_scope_arg_keys())
-
-    def _kb_scope_key(self, args: dict[str, Any]) -> str:
-        parts: list[str] = []
-        for key in self._kb_scope_arg_keys():
-            value = (args or {}).get(key)
-            if value is None or value == "" or value == [] or value == {}:
-                continue
-            if isinstance(value, list):
-                value_text = ",".join(sorted(str(x) for x in value))
-            else:
-                value_text = str(value)
-            parts.append(f"{key}={value_text}")
-        return "|".join(parts) if parts else "__unscoped__"
-
-    def _kb_semantic_query_stop_message(self, args: dict[str, Any]) -> str:
-        return (
-            "Enough scoped KB semantic queries have already been collected for this answer. "
-            "Stop searching and synthesize the final answer from the evidence gathered so far. "
-            f"Skipped extra query: {truncate_text(self._query_from_args(args), 500)}"
-        )
-
-    def _should_stop_extra_kb_semantic_query(
-        self, args: dict[str, Any], extra_params: dict[str, Any]
-    ) -> bool:
-        total = int(extra_params.get("__kb_semantic_query_total__") or 0)
-        max_total = int(getattr(self.valves, "KB_MAX_TOTAL_SEMANTIC_QUERIES", 8))
-        if max_total > 0 and total >= max_total:
-            return True
-        scope = self._kb_scope_key(args)
-        by_scope = extra_params.get("__kb_semantic_query_counts_by_scope__") or {}
-        if not isinstance(by_scope, dict):
-            by_scope = {}
-        per_scope = int(by_scope.get(scope, 0))
-        max_per_scope = int(getattr(self.valves, "KB_MAX_SEMANTIC_QUERIES_PER_SCOPE", 4))
-        return max_per_scope > 0 and per_scope >= max_per_scope
-
-    def _register_kb_semantic_query(
-        self, args: dict[str, Any], extra_params: dict[str, Any]
-    ) -> None:
-        scope = self._kb_scope_key(args)
-        by_scope = extra_params.setdefault("__kb_semantic_query_counts_by_scope__", {})
-        if not isinstance(by_scope, dict):
-            by_scope = {}
-            extra_params["__kb_semantic_query_counts_by_scope__"] = by_scope
-        by_scope[scope] = int(by_scope.get(scope, 0)) + 1
-        total = int(extra_params.get("__kb_semantic_query_total__") or 0) + 1
-        extra_params["__kb_semantic_query_total__"] = total
-        threshold = int(getattr(self.valves, "KB_FORCE_FINAL_AFTER_SCOPED_QUERY_COUNT", 4))
-        if threshold > 0 and total >= threshold:
-            extra_params["__force_final_after_tools__"] = (
-                "You have enough scoped KB evidence. Stop searching and produce the final answer now, "
-                "using inline citations if citation numbers are provided."
-            )
-
-    def _kb_file_search_discovery_guard_message(
-        self, *, original_args: dict[str, Any], base_tools: list[str]
-    ) -> str:
-        query = self._query_from_args(original_args)
-        tools = ", ".join(base_tools) if base_tools else "list_knowledge_bases/search_knowledge_bases"
-        return (
-            "Skipped unscoped search_knowledge_files to avoid a slow global file search. "
-            f"First call a knowledge-base discovery tool ({tools}) to select the relevant database/knowledge base. "
-            "Then call search_knowledge_files with knowledge_id/collection_id/database_id if the schema supports it. "
-            f"Original query: {truncate_text(query, 500)}"
-        )
-
-    def _kb_query_discovery_guard_message(
-        self,
-        *,
-        original_args: dict[str, Any],
-        discovery_tools: list[str],
-    ) -> str:
-        query = self._query_from_args(original_args)
-        tools = ", ".join(discovery_tools) if discovery_tools else "search_knowledge_files"
-        return (
-            "Skipped unscoped query_knowledge_files to avoid a slow all-knowledge-base semantic search. "
-            f"First call a KB discovery tool ({tools}) to identify the relevant database/knowledge base/files. "
-            "Then call query_knowledge_files with the narrowed scope if the schema supports it "
-            "(knowledge_id, collection_id, database_id, file_id, document_id or similar) and use count 3-5. "
-            f"Original query: {truncate_text(query, 500)}"
-        )
-
-    def _should_guard_unscoped_kb_file_search(
-        self,
-        *,
-        tool_name: str,
-        args: dict[str, Any],
-        tools_dict: dict[str, Any],
-        extra_params: dict[str, Any],
-    ) -> tuple[bool, list[str]]:
-        if not getattr(self.valves, "KB_BASE_DISCOVERY_FIRST", True):
-            return False, []
-        if not self._is_kb_file_search_tool_name(tool_name):
-            return False, []
-        if self._has_kb_scope_args(args):
-            return False, []
-        if extra_params.get("__kb_base_discovery_seen__"):
-            return False, []
-        base_tools = self._available_kb_base_discovery_tool_names(tools_dict)
-        if not base_tools:
-            return False, []
-        gate_count = int(extra_params.get("__kb_file_search_gate_count__") or 0)
-        if gate_count >= int(getattr(self.valves, "KB_MAX_DISCOVERY_GATES", 2)):
-            return False, base_tools
-        return True, base_tools
-
-    def _should_guard_unscoped_kb_query(
-        self,
-        *,
-        tool_name: str,
-        args: dict[str, Any],
-        tools_dict: dict[str, Any],
-        extra_params: dict[str, Any],
-    ) -> tuple[bool, list[str]]:
-        if not getattr(self.valves, "KB_FIRST_DISCOVERY", True):
-            return False, []
-        if not self._is_kb_query_tool_name(tool_name):
-            return False, []
-        if self._has_kb_scope_args(args):
-            return False, []
-
-        discovery_tools = self._available_kb_discovery_tool_names(tools_dict)
-        if not discovery_tools:
-            return False, []
-
-        scope_supported = self._tool_schema_supports_kb_scope(tool_name, tools_dict, extra_params)
-        discovery_seen = bool(
-            extra_params.get("__kb_base_discovery_seen__")
-            or extra_params.get("__kb_file_discovery_seen__")
-            or extra_params.get("__kb_discovery_seen__")
-        )
-
-        # If query_knowledge_files supports a KB/file scope, keep pushing the model to use it.
-        # If the schema does not support scope, allow a small-count fallback after discovery.
-        if discovery_seen and not scope_supported:
-            return False, discovery_tools
-
-        gate_count = int(extra_params.get("__kb_query_gate_count__") or 0)
-        if gate_count >= int(getattr(self.valves, "KB_MAX_DISCOVERY_GATES", 2)):
-            return False, discovery_tools
-        return True, discovery_tools
-
     async def _execute_tool_call(
         self,
         tc: dict[str, Any],
@@ -1243,112 +1002,6 @@ class Pipe:
         tool_name = self._tool_call_name(tc)
         args = self._tool_call_args(tc)
         started = time.time()
-        aliases = extra_params.get("__tool_aliases__") or {}
-        tool_key = aliases.get(tool_name, tool_name) if isinstance(aliases, dict) else tool_name
-        tool = tools_dict.get(tool_key)
-        if not tool:
-            return {
-                "tool_call_id": tool_call_id,
-                "tool_name": tool_name,
-                "content": f"Tool {tool_name!r} not found",
-            }
-
-        should_guard_file_search, base_tools = self._should_guard_unscoped_kb_file_search(
-            tool_name=tool_name,
-            args=args,
-            tools_dict=tools_dict,
-            extra_params=extra_params,
-        )
-        if should_guard_file_search:
-            extra_params["__kb_file_search_gate_count__"] = int(
-                extra_params.get("__kb_file_search_gate_count__") or 0
-            ) + 1
-            message = self._kb_file_search_discovery_guard_message(
-                original_args=args,
-                base_tools=base_tools,
-            )
-            await self._emit(
-                event_emitter,
-                "⏭️ Skipped unscoped KB file search; requesting KB discovery first",
-                done=False,
-            )
-            return {
-                "tool_call_id": tool_call_id,
-                "tool_name": tool_name,
-                "content": message,
-                "guarded": True,
-            }
-
-        should_guard, discovery_tools = self._should_guard_unscoped_kb_query(
-            tool_name=tool_name,
-            args=args,
-            tools_dict=tools_dict,
-            extra_params=extra_params,
-        )
-        if should_guard:
-            extra_params["__kb_query_gate_count__"] = int(
-                extra_params.get("__kb_query_gate_count__") or 0
-            ) + 1
-            message = self._kb_query_discovery_guard_message(
-                original_args=args,
-                discovery_tools=discovery_tools,
-            )
-            await self._emit(
-                event_emitter,
-                "⏭️ Skipped unscoped KB query; requesting KB/file discovery first",
-                done=False,
-            )
-            return {
-                "tool_call_id": tool_call_id,
-                "tool_name": tool_name,
-                "content": message,
-                "guarded": True,
-            }
-
-        if self._is_kb_file_search_tool_name(tool_name):
-            limited_args = self._limit_kb_file_search_count(args)
-            if limited_args != args:
-                await self._emit(
-                    event_emitter,
-                    "⚖️ Reduced KB file-search count to "
-                    f"{getattr(self.valves, 'KB_SEARCH_FILES_MAX_COUNT', 5)}",
-                    done=False,
-                )
-                args = limited_args
-
-        if self._is_kb_query_tool_name(tool_name):
-            if self._should_stop_extra_kb_semantic_query(args, extra_params):
-                message = self._kb_semantic_query_stop_message(args)
-                extra_params["__force_final_after_tools__"] = (
-                    "Stop searching and provide the final answer from the KB evidence gathered so far."
-                )
-                await self._emit(
-                    event_emitter,
-                    "⏭️ Skipped extra KB semantic query; enough evidence gathered",
-                    done=False,
-                )
-                return {
-                    "tool_call_id": tool_call_id,
-                    "tool_name": tool_name,
-                    "content": message,
-                    "guarded": True,
-                }
-
-            if self._has_kb_scope_args(args):
-                limited_args = self._limit_kb_query_count(args)
-                limit_name = "KB_QUERY_MAX_COUNT"
-            else:
-                limited_args = self._limit_unscoped_kb_query_count(args)
-                limit_name = "KB_UNSCOPED_QUERY_MAX_COUNT"
-            if limited_args != args:
-                await self._emit(
-                    event_emitter,
-                    "⚖️ Reduced KB query count to "
-                    f"{getattr(self.valves, limit_name, 5)}",
-                    done=False,
-                )
-                args = limited_args
-
         await self._emit(
             event_emitter,
             f"🛠️ Running tool: {tool_name}"
@@ -1359,7 +1012,15 @@ class Pipe:
             ),
             done=False,
         )
-
+        aliases = extra_params.get("__tool_aliases__") or {}
+        tool_key = aliases.get(tool_name, tool_name) if isinstance(aliases, dict) else tool_name
+        tool = tools_dict.get(tool_key)
+        if not tool:
+            return {
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "content": f"Tool {tool_name!r} not found",
+            }
         try:
             if tool.get("direct"):
                 event_call = extra_params.get("__event_call__")
@@ -1408,16 +1069,6 @@ class Pipe:
                 )
             text = self._stringify(result)
             self._collect_sources(tool_name, args, result, text, extra_params)
-            if self._is_kb_base_discovery_tool_name(tool_name):
-                extra_params["__kb_base_discovery_seen__"] = True
-                extra_params["__kb_discovery_seen__"] = True
-            elif self._is_kb_file_search_tool_name(tool_name):
-                extra_params["__kb_file_discovery_seen__"] = True
-                extra_params["__kb_discovery_seen__"] = True
-            elif self._is_kb_discovery_tool_name(tool_name):
-                extra_params["__kb_discovery_seen__"] = True
-            if self._is_kb_query_tool_name(tool_name) and self._has_kb_scope_args(args):
-                self._register_kb_semantic_query(args, extra_params)
             await self._emit(
                 event_emitter,
                 f"✅ Tool finished: {tool_name} ({time.time() - started:.1f}s)",
@@ -1468,7 +1119,333 @@ class Pipe:
             ]
         )
 
+
+    # ------------------------- Tool policy / pruning -------------------------
+
+    def _filter_noise_native_tools_for_query(
+        self, tools: dict[str, Any], query: str, event_emitter=None
+    ) -> dict[str, Any]:
+        """Hide unrelated native/builtin tools unless the user explicitly asks.
+
+        The system prompt alone is not enough: if view_note/create_automation/etc.
+        are exposed, tool-capable models may still pick them. This keeps KB/GIS/web
+        routing cleaner and reduces the tool schema shown to the model.
+        """
+        if not getattr(self.valves, "FILTER_NOISE_NATIVE_TOOLS", True):
+            return tools
+        q = (query or "").lower()
+
+        wants_notes = any(x in q for x in ["note", "notes", "заметка", "заметки", "笔记", "便签"])
+        wants_automation = any(x in q for x in ["automation", "automations", "remind", "reminder", "task", "tasks", "напомни", "задач", "提醒", "任务"])
+        wants_time = any(x in q for x in ["timestamp", "current time", "unix time", "время", "таймстамп", "时间", "时间戳"])
+        wants_calendar = any(x in q for x in ["calendar", "event", "meeting", "календар", "встреч", "日历", "会议"])
+
+        def keep(name: str) -> bool:
+            n = str(name or "").lower()
+            if ("note" in n or "notes" in n) and not wants_notes:
+                return False
+            if any(x in n for x in ["automation", "automations", "reminder"]):
+                return wants_automation
+            if re.search(r"(^|_)tasks?($|_)", n) and not wants_automation:
+                return False
+            if "timestamp" in n and not wants_time:
+                return False
+            if any(x in n for x in ["calendar", "event"]):
+                return wants_calendar
+            if any(x in n for x in ["memory", "channel", "chat", "image", "code"]):
+                return False
+            return True
+
+        filtered = {k: v for k, v in (tools or {}).items() if keep(k)}
+        removed = len(tools or {}) - len(filtered)
+        if removed:
+            # Fire-and-forget best effort; caller is async but this helper is sync.
+            self._debug("filtered_noise_native_tools", {"removed": removed})
+        return filtered
+
+    async def _apply_tool_call_policy(
+        self,
+        tc: dict[str, Any],
+        name: str,
+        args: dict[str, Any],
+        policy_counts: dict[str, int],
+        event_emitter,
+    ) -> Optional[dict[str, Any]]:
+        """Clamp expensive KB calls and stop repeated broad retrieval."""
+        n = str(name or "").lower()
+        if "query_knowledge_files" in n:
+            policy_counts["kb_query"] = policy_counts.get("kb_query", 0) + 1
+            max_calls = int(getattr(self.valves, "MAX_KB_QUERY_CALLS", 2))
+            if policy_counts["kb_query"] > max_calls:
+                await self._emit(
+                    event_emitter,
+                    f"⚠️ Skipping extra query_knowledge_files call after {max_calls} KB query call(s)",
+                    done=False,
+                )
+                return None
+            return await self._clamp_tool_count(
+                tc,
+                args,
+                int(getattr(self.valves, "KB_QUERY_MAX_COUNT", 6)),
+                "query_knowledge_files",
+                event_emitter,
+            )
+        if "search_knowledge_files" in n:
+            policy_counts["kb_search"] = policy_counts.get("kb_search", 0) + 1
+            max_calls = int(getattr(self.valves, "MAX_KB_SEARCH_CALLS", 2))
+            if policy_counts["kb_search"] > max_calls:
+                await self._emit(
+                    event_emitter,
+                    f"⚠️ Skipping extra search_knowledge_files call after {max_calls} KB search call(s)",
+                    done=False,
+                )
+                return None
+            return await self._clamp_tool_count(
+                tc,
+                args,
+                int(getattr(self.valves, "KB_SEARCH_MAX_COUNT", 6)),
+                "search_knowledge_files",
+                event_emitter,
+            )
+        return tc
+
+    async def _clamp_tool_count(
+        self,
+        tc: dict[str, Any],
+        args: dict[str, Any],
+        max_count: int,
+        tool_label: str,
+        event_emitter,
+    ) -> dict[str, Any]:
+        if not isinstance(args, dict):
+            return tc
+        raw_count = args.get("count")
+        try:
+            count = int(raw_count)
+        except Exception:
+            count = None
+        if count is not None and count > max_count:
+            new_args = dict(args)
+            new_args["count"] = max_count
+            self._set_tool_call_args(tc, new_args)
+            await self._emit(
+                event_emitter,
+                f"⚙️ Clamped {tool_label} count: {count} → {max_count}",
+                done=False,
+            )
+        return tc
+
+    def _set_tool_call_args(self, tc: dict[str, Any], args: dict[str, Any]) -> None:
+        if not isinstance(tc, dict):
+            return
+        if isinstance(tc.get("function"), dict):
+            tc["function"]["arguments"] = json.dumps(args, ensure_ascii=False)
+        else:
+            tc["arguments"] = args
+
+    def _is_kb_tool_name(self, name: str) -> bool:
+        n = str(name or "").lower()
+        return any(
+            x in n
+            for x in [
+                "query_knowledge_files",
+                "search_knowledge_files",
+                "view_knowledge",
+                "view_file",
+            ]
+        )
+
     # ------------------------- Scoping -------------------------
+
+    async def _infer_helper_tool_intent(
+        self, query: str, event_emitter=None
+    ) -> set[str]:
+        """Infer which injected REST helper families are worth exposing.
+
+        This only affects extra injected REST helpers, not native OpenWebUI tools.
+        LLM routing is preferred because GIS/web intent is semantic, not just a
+        keyword problem. Keyword matching remains as a safe fallback when the
+        router call fails or returns invalid JSON.
+        """
+        if not (query or "").strip():
+            return set()
+
+        if getattr(self.valves, "USE_LLM_INTENT_ROUTER", True):
+            routed = await self._llm_helper_tool_intent(
+                query, event_emitter=event_emitter
+            )
+            if routed is not None:
+                return routed
+
+        fallback = self._keyword_helper_tool_intent(query)
+        await self._emit(
+            event_emitter,
+            "🧭 Helper intent router fallback: "
+            + (", ".join(sorted(fallback)) if fallback else "none"),
+            done=False,
+        )
+        return fallback
+
+    async def _llm_helper_tool_intent(
+        self, query: str, event_emitter=None
+    ) -> Optional[set[str]]:
+        """Use the configured LLM as a tiny no-tools router for helper exposure."""
+        system = (
+            "You are a tool-routing classifier for an OpenWebUI Pipe. "
+            "Return ONLY valid JSON, no markdown. "
+            "Decide which EXTRA injected REST helper tool families should be exposed "
+            "before the main tool loop. This decision does not select the final answer. "
+            "Allowed helper_intents values are: web, gis. "
+            "Use gis only when the latest user request explicitly needs GIS/ArcGIS/geospatial software operations such as opening/searching a GIS project, map, layer, feature table, geometry, spatial query, extent, CRS, coordinates, WMS/WFS, shapefile, or GeoJSON. "
+            "Do NOT use gis merely because the request mentions a geographic place, geological area, mineral deposit, field area, drilling, exploration history, map-like document text, or the Russian words площадь/месторождение/рудопроявление/геология. Those are usually KB/document searches unless the user asks for GIS layers/features/maps. "
+            "Use web only when the request needs public web, current/latest/news/URL/external facts. "
+            "For ordinary knowledge-base/document search, code review, rewriting, summarization, or general reasoning, use an empty list. "
+            "Examples: 'Лекын-Тальбейская площадь история бурения' -> []; 'найди слой Лекын-Тальбей в GIS' -> ['gis']; 'открой ArcGIS проект и покажи слои' -> ['gis']; 'latest license news' -> ['web']. "
+            "If the user explicitly restricts to KB/documents only, use an empty list. "
+            "If uncertain, prefer an empty list. "
+            "Schema: {\"helper_intents\":[...],\"confidence\":0.0,\"reason\":\"short\"}."
+        )
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": query},
+        ]
+        try:
+            response = await self._external_chat_completion(
+                messages=messages,
+                tools_param=None,
+                use_tools=False,
+                max_tokens=int(getattr(self.valves, "LLM_INTENT_ROUTER_MAX_TOKENS", 160)),
+                timeout_seconds=float(
+                    getattr(self.valves, "LLM_INTENT_ROUTER_TIMEOUT_SECONDS", 30.0)
+                ),
+            )
+            content = (self._first_message_from_completion(response).get("content") or "").strip()
+            data = self._parse_json_object(content)
+            if not isinstance(data, dict):
+                raise ValueError("router returned non-JSON content")
+            raw_intents = data.get("helper_intents") or []
+            if not isinstance(raw_intents, list):
+                raise ValueError("helper_intents must be a list")
+            intents = {str(x).lower().strip() for x in raw_intents}
+            intents = {x for x in intents if x in {"web", "gis"}}
+            try:
+                confidence = float(data.get("confidence", 0.0))
+            except Exception:
+                confidence = 0.0
+            min_confidence = float(getattr(self.valves, "LLM_INTENT_ROUTER_MIN_CONFIDENCE", 0.70))
+            if intents and confidence < min_confidence:
+                intents = set()
+            reason = truncate_text(data.get("reason", ""), 120)
+            await self._emit(
+                event_emitter,
+                "🧭 LLM helper intent: "
+                + (", ".join(sorted(intents)) if intents else "none")
+                + (f" — {reason}" if reason else ""),
+                done=False,
+            )
+            return intents
+        except Exception as exc:
+            self._debug("llm_intent_router_failed", f"{type(exc).__name__}: {exc}")
+            await self._emit(
+                event_emitter,
+                f"⚠️ LLM helper intent router failed; using keyword fallback",
+                done=False,
+            )
+            return None
+
+    def _parse_json_object(self, text: str) -> Optional[dict[str, Any]]:
+        text = (text or "").strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            pass
+        match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+        if not match:
+            return None
+        try:
+            parsed = json.loads(match.group(0))
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+
+    def _keyword_helper_tool_intent(self, query: str) -> set[str]:
+        """Conservative fallback when the LLM router is unavailable."""
+        q = (query or "").lower()
+        intents: set[str] = set()
+
+        explicit_scope = self._explicit_tool_scope(query)
+        if explicit_scope in {"web", "gis"}:
+            intents.add(explicit_scope)
+            return intents
+        if explicit_scope == "kb":
+            return intents
+
+        gis_terms = [
+            "gis",
+            "гис",
+            "arcgis",
+            "qgis",
+            "map",
+            "maps",
+            "mapping",
+            "geospatial",
+            "geojson",
+            "shapefile",
+            "layer",
+            "layers",
+            "feature",
+            "features",
+            "spatial",
+            "bbox",
+            "extent",
+            "crs",
+            "wfs",
+            "wms",
+            "карта",
+            "карты",
+            "слой",
+            "слои",
+            "объект",
+            "объекты",
+            "геодан",
+            "пространствен",
+        ]
+        web_terms = [
+            "web",
+            "internet",
+            "online",
+            "google",
+            "browser",
+            "url",
+            "http://",
+            "https://",
+            "site:",
+            "current",
+            "latest",
+            "today",
+            "news",
+            "recent",
+            "public",
+            "external",
+            "интернет",
+            "веб",
+            "гугл",
+            "сайт",
+            "ссылк",
+            "новост",
+            "последн",
+            "актуальн",
+            "сегодня",
+        ]
+
+        if any(term in q for term in gis_terms):
+            intents.add("gis")
+        if any(term in q for term in web_terms):
+            intents.add("web")
+        return intents
 
     def _explicit_tool_scope(self, query: str) -> Optional[str]:
         q = (query or "").lower()
@@ -1793,6 +1770,7 @@ class Pipe:
         tools_param: Optional[list[dict[str, Any]]],
         use_tools: bool,
         max_tokens: int,
+        timeout_seconds: Optional[float] = None,
     ) -> dict[str, Any]:
         messages = self._normalize_messages_for_provider(messages)
         base = self.valves.LLM_BASE_URL.rstrip("/")
@@ -1809,7 +1787,7 @@ class Pipe:
             payload["tools"] = tools_param
             payload["tool_choice"] = "auto"
         async with httpx.AsyncClient(
-            timeout=float(self.valves.LLM_TIMEOUT_SECONDS)
+            timeout=float(timeout_seconds or self.valves.LLM_TIMEOUT_SECONDS)
         ) as client:
             resp = await client.post(
                 f"{base}/chat/completions", headers=headers, json=payload
@@ -1958,24 +1936,12 @@ class Pipe:
             if not isinstance(spec, dict):
                 continue
             params = spec.get("parameters") or {"type": "object", "properties": {}}
-            exposed_name = str(spec.get("name") or name)
-            description = str(spec.get("description") or name)
-            if self._is_kb_query_tool_name(exposed_name):
-                description = (
-                    description
-                    + " IMPORTANT: before using this tool, first discover the relevant knowledge base/files with list/search knowledge tools. Avoid unscoped all-database queries; pass knowledge_id/collection_id/database_id/file_id/document_id if the schema supports it, and start with count 3-5."
-                )
-            elif self._is_kb_discovery_tool_name(exposed_name):
-                description = (
-                    description
-                    + " Use this before query_knowledge_files to narrow the database, knowledge base, collection, or file set."
-                )
             out.append(
                 {
                     "type": "function",
                     "function": {
-                        "name": exposed_name,
-                        "description": description,
+                        "name": spec.get("name") or name,
+                        "description": spec.get("description") or name,
                         "parameters": params,
                     },
                 }
