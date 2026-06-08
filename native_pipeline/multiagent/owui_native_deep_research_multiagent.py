@@ -1,6 +1,6 @@
 """
 title: OWUI Native Deep Research Multi-Agent Pipe
-version: 0.7.0-dialogue-split-final
+version: 0.7.3-kb-agent-self-scope
 requirements: httpx>=0.27.0, pydantic>=2.0.0
 
 Clean multi-agent Pipe.
@@ -16,8 +16,10 @@ Design:
 - Specialists return structured result packets to main_agent instead of final user-facing reports.
 - A dedicated main-agent final review step re-reads the original question and integrates specialist packets into one final report.
 - KB agent UI shows search_knowledge_files/query_knowledge_files query, count, and scope details.
+- KB agent uses native-like KB behavior: broad first evidence query, selective scoping after discovery, and native note/file viewing tools when available.
 - Underlying OpenWebUI/native helper tools are retained, but exposed only inside specialists.
 - KB agent uses the user-provided geology analyst prompt.
+- KB query scoping is agent-controlled: the pipeline displays discovered scope but does not inject knowledge_ids/file_ids automatically.
 - No legacy single-agent prompt block.
 """
 
@@ -36,7 +38,7 @@ from typing import Any, Optional, ClassVar
 import httpx
 from pydantic import BaseModel, Field
 
-VERSION = "0.7.0-dialogue-split-final"
+VERSION = "0.7.3-kb-agent-self-scope"
 
 
 def truncate_text(value: Any, limit: int = 400) -> str:
@@ -84,9 +86,10 @@ class Pipe:
             "EMIT_OPENWEBUI_CITATION_EVENTS": True,
             "SOURCE_MAX_ITEMS": 12,
             "SOURCE_MIN_SNIPPET_CHARS": 30,
-            "KB_SEARCH_FILES_MAX_COUNT": 5,
-            "KB_QUERY_MAX_COUNT": 5,
-            "KB_AUTO_SCOPE_QUERY_FROM_FILE_SEARCH": True,
+            "KB_SEARCH_FILES_MAX_COUNT": 20,
+            "KB_QUERY_MAX_COUNT": 10,
+            "KB_AUTO_SCOPE_QUERY_FROM_FILE_SEARCH": False,
+            "KB_AUTO_SCOPE_QUERY_MODE": "off",  # off = agent decides; no automatic knowledge_id/file_id injection
             "KB_AUTO_SCOPE_MAX_KNOWLEDGE_IDS": 3,
             "KB_AUTO_SCOPE_MAX_FILE_IDS": 8,
             "INJECT_REST_AGENT_TOOLS": True,
@@ -590,8 +593,8 @@ If a GIS tool returns a markdown map link, use it exactly as-is in your response
 1. Answer from internal knowledge first if sufficient.
 2. Knowledge base access — two distinct modes:
    a. LIST/BROWSE files → call **search_knowledge_files** with NO semantic query. Return the file list as-is. Do not run semantic search for this task.
-   b. ANSWER A QUESTION about content → use query_knowledge_files() with relevant keywords. Max 5 sources per query. Expand search gradually from broad to specific.
-First, discover knowledge base ID and filenames in it, may be it should be enough to answer. After search_knowledge_files returns relevant files, use the returned knowledge_id/file_id scope for query_knowledge_files whenever the tool schema supports it.
+   b. ANSWER A QUESTION about content → use query_knowledge_files() with relevant keywords. Max 10 sources per query. Expand search gradually from broad to specific.
+First, discover knowledge base ID and filenames in it, may be it should be enough to answer. Use broad content query when file discovery is incomplete; after enough relevant files/bases are discovered, use the returned knowledge_id/file_id scope for targeted follow-up query_knowledge_files whenever the tool schema supports it. Do not spend all iterations on discovery.
 3. ONLY if GIS data is explicitly requested for a specific object, Data Cube, modeling, or study cards → use GIS tools / knowledge graph.
 4. search_web → only if knowledge base returned nothing.
 5. sub_agent → only when >5 tool calls are needed.
@@ -1899,27 +1902,31 @@ Final review rules:
         notes: list[str] = []
         if self._is_kb_file_search_tool_name(tool_name, tool):
             out, changed = self._limit_kb_count(
-                out, int(getattr(self.valves, "KB_SEARCH_FILES_MAX_COUNT", 5))
+                out, int(getattr(self.valves, "KB_SEARCH_FILES_MAX_COUNT", 20))
             )
             if changed:
                 notes.append(
-                    f"reduced file-search count→{getattr(self.valves, 'KB_SEARCH_FILES_MAX_COUNT', 5)}"
+                    f"reduced file-search count→{getattr(self.valves, 'KB_SEARCH_FILES_MAX_COUNT', 20)}"
                 )
 
         if self._is_kb_query_tool_name(tool_name, tool):
             out, changed = self._limit_kb_count(
-                out, int(getattr(self.valves, "KB_QUERY_MAX_COUNT", 5))
+                out, int(getattr(self.valves, "KB_QUERY_MAX_COUNT", 10))
             )
             if changed:
                 notes.append(
-                    f"reduced query count→{getattr(self.valves, 'KB_QUERY_MAX_COUNT', 5)}"
+                    f"reduced query count→{getattr(self.valves, 'KB_QUERY_MAX_COUNT', 10)}"
                 )
-            if getattr(
-                self.valves, "KB_AUTO_SCOPE_QUERY_FROM_FILE_SEARCH", True
-            ) and not self._has_kb_scope_args(out):
-                injected = self._inject_last_kb_search_scope(out, tool, extra_params)
-                if injected:
-                    notes.append(injected)
+            query_no = int(extra_params.get("__kb_query_call_count__") or 0) + 1
+            extra_params["__kb_query_call_count__"] = query_no
+            # v0.7.3: do not inject knowledge_id/file_id scope automatically.
+            # kb_agent sees search_knowledge_files results in its own tool-loop
+            # context and must decide whether each query_knowledge_files call should
+            # be broad/unscoped or scoped. We only display the scope it chose in UI.
+            if not self._has_kb_scope_args(out):
+                notes.append("agent-chosen query scope: broad/unscoped")
+            else:
+                notes.append("agent-chosen query scope: explicit")
         return out, " | ".join(notes)
 
     def _inject_last_kb_search_scope(
@@ -2081,7 +2088,7 @@ Final review rules:
         if file_names:
             names = file_names[: int(getattr(self.valves, "UI_KB_FILE_NAMES_MAX", 3))]
             file_preview = " | files: " + "; ".join(truncate_text(x, 70) for x in names)
-        return f"remembered scope: {len(knowledge_ids)} KB, {len(file_ids)} file/doc{file_preview}"
+        return f"observed search scope: {len(knowledge_ids)} KB, {len(file_ids)} file/doc{file_preview}"
 
     # ------------------------------------------------------------------
     # Filtering / routing
@@ -2174,6 +2181,11 @@ Final review rules:
                 "list_knowledge",
                 "view_knowledge",
                 "view_file",
+                "view_note",
+                "read_note",
+                "open_note",
+                "note_file",
+                "read_file",
             ]
         )
 
@@ -3216,7 +3228,7 @@ Final review rules:
                     self.valves, "UI_SHOW_COUNT_REDUCTION_NOTES", False
                 ):
                     visible.append("⚖️ " + chunk)
-            elif lower.startswith("remembered scope"):
+            elif lower.startswith("remembered scope") or lower.startswith("observed search scope"):
                 if self._ui_verbose() or getattr(
                     self.valves, "UI_SHOW_KB_SCOPE_REMEMBER_NOTES", True
                 ):
